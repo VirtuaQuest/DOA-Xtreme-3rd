@@ -745,8 +745,9 @@ def char_files_load(module, a):
 # A character's soft body's update (FUN_7000009ed0: when the character has a soft body (+0x78), a tail call to
 # 0x7000268020 with it and the character's bone matrices (+0x20); the update steps the soft body and writes its points'
 # world matrices): after it the runtime pulls the breasts' points down along gravity (bust weight) and pushes the two
-# breasts apart where they meet (runtime/hle/body_shape.c rt_body_soft_post). Nothing needs taking back: the points'
-# matrices are written afresh every frame before the update (seen: none was as it was left).
+# breasts apart where they meet, keeps them out of the arms and of the stage (runtime/hle/body_shape.c
+# rt_body_soft_post, given the guest CPU to call Stage::CastSegment). Nothing needs taking back: the points' matrices
+# are written afresh every frame before the update (seen: none was as it was left).
 SOFT_BODY_UPDATE = (
     0xF9403C08,                # ldr  x8, [x0, #0x78]      (the soft body)
     (0xB4000008, 0xFF00001F),  # cbz  x8
@@ -760,10 +761,28 @@ def soft_body_update(module, a):
     w = module.words[(a - module.lo) // 4]
     off = (w & 0x3FFFFFF) - (1 << 26 if w & (1 << 25) else 0)
     fn = a + off * 4
-    return ('{ extern void rt_body_soft_post(uint64_t, uint64_t); '
+    return ('{ extern void rt_body_soft_post(Cpu *, uint64_t, uint64_t); '
             f'extern void f_{fn:x}(Cpu *); uint64_t p_ = c->x[0], m_ = c->x[1]; '
-            f'f_{fn:x}(c); rt_body_soft_post(p_, m_); return; }}'
+            f'f_{fn:x}(c); rt_body_soft_post(c, p_, m_); return; }}'
             f'  /* {a:#x}: a soft body\'s update, then the bust weight and contact (tools/patches.py) */')
+
+
+# A mesh object's skinning palette being built (FUN_70002a4bf0: x1 points at {its NodeObj palette block, ?, the
+# matrix set}; each slot is the bone's inverse bind matrix times the set's matrix for it). The renderer fills a set only
+# with the bones of the game's own skeleton, so bones a costume model was given (doaxmod.py bust-rig) would read zeros:
+# the runtime fills them first (runtime/hle/body_shape.c rt_body_palette), then the first load goes on as it was.
+PALETTE_BUILD = (
+    0xA9402428,  # ldp  x8, x9, [x1]           (the NodeObj block, the second word)
+    0xB940050B,  # ldr  w11, [x8, #4]          (the palette's size)
+    0xF940082A,  # ldr  x10, [x1, #0x10]       (the matrix set)
+    0x721E756C,  # ands w12, w11, #0xfffffffc
+)
+
+
+def palette_build(module, a):
+    return ('{ extern void rt_body_palette(uint64_t); rt_body_palette(c->x[1]); '
+            'uint64_t ea = c->x[1]; uint64_t a = LD64(ea), b = LD64(ea + 8); c->x[8] = a; c->x[9] = b; }'
+            f'  /* {a:#x}: a skinning palette, the extra bones\' matrices filled first (tools/patches.py) */')
 
 
 def find_one(words, pattern, what):
@@ -829,4 +848,6 @@ def find(module):
     patches[module.lo + (i + 3) * 4] = char_files_load
     i = find_one(module.words, SOFT_BODY_UPDATE, 'soft body update')
     patches[module.lo + (i + 4) * 4] = soft_body_update
+    i = find_one(module.words, PALETTE_BUILD, 'palette build')
+    patches[module.lo + i * 4] = palette_build
     return patches

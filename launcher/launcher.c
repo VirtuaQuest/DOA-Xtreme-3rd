@@ -302,7 +302,7 @@ static int bind_assign(int *b, int slot, int host) {
 #define MAXMODS 64
 // The settings: the numbers (1: as she is; runtime/hle/body_shape.c BODY_KEYS has the same names and ranges), then the
 // breast physics (K_PHYS: the k_girls index whose physics she takes, -1 her own; K_AMOUNT: how far)
-enum { K_BUST, K_BUST_JIG, K_BUTT, K_BUTT_JIG, K_THIGH, K_THIGH_JIG, K_ARM, K_CALF, K_WAIST, K_WEIGHT, K_CONTACT, NVAL, K_PHYS = NVAL,
+enum { K_BUST, K_BUST_JIG, K_BUTT, K_BUTT_JIG, K_THIGH, K_THIGH_JIG, K_ARM, K_CALF, K_WAIST, K_WEIGHT, K_CONTACT, K_FIRM, K_SOFT, NVAL, K_PHYS = NVAL,
        K_AMOUNT, NKEYS };
 static const struct { const char *key; const wchar_t *label; float lo, hi; BOOL pct; } k_vals[NVAL] = {
     {"bust_size", L"Bust size", .3f, 2.5f, FALSE},   {"bust_jiggle", L"Bust jiggle", 0, 2, TRUE},
@@ -310,7 +310,8 @@ static const struct { const char *key; const wchar_t *label; float lo, hi; BOOL 
     {"thigh_size", L"Thighs", .7f, 2.0f, FALSE},     {"thigh_jiggle", L"Thigh jiggle", 0, 2, TRUE},
     {"arm_size", L"Arms", .7f, 2.0f, FALSE},         {"calf_size", L"Calves", .7f, 2.0f, FALSE},
     {"waist_size", L"Waist", .7f, 1.8f, FALSE},       {"bust_weight", L"Bust weight", .5f, 3, TRUE},
-    {"bust_contact", L"Bust contact", 0, 1, TRUE},
+    {"bust_contact", L"Bust contact", 0, 1, TRUE},    {"bust_firmness", L"Bust firmness", 0, 3, TRUE},
+    {"bust_softness", L"Bust softness", 0, 2, TRUE},
 };
 // A girl's settings in one body.ini; has[]: the ones the file sets ("bust_physics = none" sets her own over a mod's)
 typedef struct { float v[NVAL], amount; int phys; BOOL has[NKEYS]; } Body;
@@ -869,7 +870,7 @@ static int play(void) {
 // centered; ROLE_VALUE: a slider's value)
 enum { ROLE_LABEL, ROLE_NOTE, ROLE_HEAD, ROLE_FPS, ROLE_CENTER, ROLE_VALUE, ROLE_BUTTON = 0x100, ROLE_PRIMARY,
        ROLE_CHECK, ROLE_TAB };
-enum { MAIN_W = 860, MAIN_H = 600, MAIN_HEADER = 122, TAB_Y = 138, PAD_W = 240, PAD_H = 180 };
+enum { MAIN_W = 860, MAIN_H = 650, MAIN_HEADER = 122, TAB_Y = 138, PAD_W = 240, PAD_H = 180 };
 
 typedef struct { HDC dc; HBITMAP bmp; HGDIOBJ old; int w, h; } Backdrop;
 static Backdrop g_main_bd;
@@ -1638,7 +1639,7 @@ static void body_note(void) {  // what she gets, and the mods that set her too
     }
     if (n > 0)
         swprintf(t + n, 1400 - n, L" Jiggle: how lively the soft parts are (a bigger part swings further on its own). "
-                                  L"Arms, thighs, calves, waist: thickness. Bust weight: heavier hangs lower, toward the ground. Bust contact: a bigger bust gives way to the arms and its two sides to each other (0 %: they pass through). Saved "
+                                  L"Arms, thighs, calves, waist: thickness. Bust weight: heavier hangs lower, toward the ground. Bust contact: a bigger bust gives way to the arms and its two sides to each other (0 %: they pass through); firmness: how much it keeps its shape rather than squashing; softness: how much the BustRig mod's extra bones wobble. Saved "
                                   L"in body.ini beside larecomp.ini by Save "
                                   L"or Play.");
     SetWindowTextW(g_body_note, t);

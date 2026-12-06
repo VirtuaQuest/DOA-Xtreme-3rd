@@ -177,6 +177,10 @@ BODY_INI = '''# Body settings, read by the game when it starts (docs/MODDING.md,
 #                            bends; lighter sit higher. 0.5 to 3
 # bust_contact = 1           how firmly a bigger or heavier bust meets her arms and itself: 1 the breasts give way
 #                            to the arms and push each other apart (the default), 0 they pass through. 0 to 1
+# bust_firmness = 1          how much a pressed breast keeps its shape: more moves it whole, less squashes it
+#                            (to a fifth of its depth at most). 0 to 3
+# bust_softness = 1          with more breast bones (bust-rig): how much the extra bones wobble, lag and spring back
+#                            on their own; 0 they only follow the game's 18 points. 0 to 2
 # butt_size = 1.1            the same for her bottom (0.5 to 2.5), and butt_jiggle (0 to 2)
 # thigh_size = 1.1           thickness (0.7 to 2), and thigh_jiggle (0 to 2)
 # arm_size = 0.9             thickness: arm_size, calf_size (0.7 to 2), waist_size (0.7 to 1.8)
@@ -550,6 +554,40 @@ def model_paths(game, target):
     return tmc_p, tmcl_p
 
 
+def cmd_bust_rig(a):
+    """More bones for the breasts in costume models (tmc.bust_rig), written to a mod. Targets: costume model paths
+    (_TMC.tmc game paths) or a girl's code (every costume of hers: KAS covers the eight girls who wear Kasumi's body)."""
+    import tmc
+    game = Game()
+    targets = []
+    for t in a.targets:
+        if t.upper() in GIRLS or len(t) == 3:
+            code = t.upper()
+            targets += sorted(f for f in game.files if f'/character/{code}/costume/' in f and f.endswith('_TMC.tmc'))
+        else:
+            targets.append(model_paths(game, t)[0])
+    if a.limit:
+        targets = targets[:a.limit]
+    done = total_bones = 0
+    for tp in targets:
+        lp = tp.replace('_TMC.tmc', '_TMCL.tmcl')
+        try:
+            m = tmc.Model(game.read(tp), game.read(lp))
+            nb, nv = tmc.bust_rig(m, a.per_breast)
+        except (ValueError, KeyError, AssertionError) as e:
+            print(f'{tp}: left as it is ({e})')
+            continue
+        if not nb:
+            print(f'{tp}: no breast soft body')
+            continue
+        write_mod_file(a.mod, tp, bytes(m.tmc))
+        write_mod_file(a.mod, lp, bytes(m.tmcl))
+        print(f'{tp}: {nb} bones added, {nv} vertices re-weighted')
+        done += 1
+        total_bones += nb
+    print(f'{done} of {len(targets)} costume models rigged')
+
+
 def cmd_skeleton(a):
     """A model's node tree: each node's parent and bind-pose position (metres, the model's axes: x her left, y up, z
     forward, the hips at the origin), its kind (MOT: animated body bones, OPT: helpers, face and physics bones, WGT: a
@@ -836,6 +874,11 @@ def main():
     p.add_argument('--filter', help='only nodes whose name contains this'); p.add_argument('--json')
     p.set_defaults(fn=cmd_skeleton)
     p = sub.add_parser('check'); p.add_argument('mod'); p.set_defaults(fn=cmd_check)
+    p = sub.add_parser('bust-rig', help='more breast bones in costume models, into a mod')
+    p.add_argument('mod'); p.add_argument('targets', nargs='+', help='costume model paths, or girl codes (all hers)')
+    p.add_argument('--per-breast', type=int, default=53, help='extra bones a breast, at most (default 53: 71 with the 18 points)')
+    p.add_argument('--limit', type=int, help='only the first N models (for a test)')
+    p.set_defaults(fn=cmd_bust_rig)
     a = ap.parse_args()
     return a.fn(a) or 0
 

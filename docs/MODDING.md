@@ -353,6 +353,8 @@ can be changed without new models.
 | Arms, Calves, Waist | `arm_size`, `calf_size`, `waist_size` | Thickness (calves: below the knee) | 0.70 to 2.00 (waist 1.80) |
 | Bust weight | `bust_weight` | How heavy her breasts are: heavier ones hang lower along gravity, however she stands or bends; lighter ones sit higher | 50 to 300 % |
 | Bust contact | `bust_contact` | With a bigger or heavier bust, the breasts give way to her arms and push each other apart, instead of passing through (0 %: as before) | 0 to 100 % |
+| Bust softness | `bust_softness` | With the BustRig mod: how much its extra breast bones wobble, lag and spring back on their own (0 %: they only follow the game's 18 points) | 0 to 200 % |
+| Bust firmness | `bust_firmness` | How much a pressed breast keeps its shape rather than squashing (it squashes to about a fifth of its depth at most) | 0 to 300 % |
 
 These settings are the girl's, whatever mods are on: Save (or Play) writes them in `body.ini` beside `larecomp.ini`,
 which the game reads after every mod's, so they win. The character select screen shows the girls without them; every
@@ -390,12 +392,22 @@ the later one by name wins for each setting both set, and the launcher's `body.i
   - **Bust weight** pulls the breasts toward the ground every frame, after the game's own physics: each soft-body
     point down along gravity by how far out it is (the tip most). Standing, they hang lower; bending over, they hang
     down from her; lying back, they settle toward her chest. The jiggle goes on as before on top of it.
-  - **Bust contact** (on with a bigger or heavier bust), every frame after the physics. Her arms (shoulder to elbow,
-    elbow to wrist, and the hand) press the breasts in where they lie on them. And when the two breasts have
+  - **Bust contact** (on with a bigger or heavier bust), every frame after the physics. Her arms as drawn (the arm,
+    hand and finger skin of her body, moved as the game draws it each frame, Arms slider included) press the breasts
+    in where they lie on them, the breast squashing round the arm in a
+    smooth groove that eases in and out (Bust firmness: how much it keeps its shape instead). The floor, tables and
+    loungers keep the breasts out, after the weight and these pushes too. And when the two breasts have
     swung toward each other (sideways) by more than 5 mm, both are pushed back apart, half each, their inner sides
     most, so they press together instead of going through each other. Swaying together, the same way, they move
     freely. The log says how often: `[body] bust contact: they moved toward each other up to 4.5 cm; pushed apart in
     370 of 600 updates`.
+- **More breast bones** (`doaxmod.py bust-rig <mod> KAS MAR HON`, or costume model paths): every costume model gets
+  53 more bones a breast, between its 18 soft-body points, and the breast's skin is spread over all 71. The game's
+  physics still moves the 18; the new ones have physics of their own (they lag, wobble and ripple, and spring back
+  after a dent: **Bust softness**, 0 % to follow the 18 only), and arms, the other breast and the stage press each,
+  so a breast takes finer shapes where something presses into it. Kasumi's
+  covers the eight girls who wear her body. It writes about 8 MB a costume (all of them: about 18 GB); a costume
+  without it keeps 18. To turn it off: the mod's On box in the Mods tab.
 - **Jiggle** scales how lively each soft-body point is, as the game's own softness levels do (level 8 is about x1.5).
   Points the game keeps nearly still stay still.
 - **`bust_physics`** gives her the other girl's breast physics for each costume: the game's own tuning for that girl,

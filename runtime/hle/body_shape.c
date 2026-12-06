@@ -15,6 +15,10 @@
 //                               frame, however she stands or bends (the further out, the more); lighter ones sit higher
 //   bust_contact = 1            how firmly a bigger or heavier bust meets the arms and itself: 1 the breasts give way
 //                               to her arms and push each other apart; 0 they pass through, as before
+//   bust_firmness = 1           how much a breast pressed by an arm keeps its shape rather than squashing (1: 30 % of the
+//                               push moves it whole, the rest squashes it, to a fifth of its depth at most)
+//   bust_softness = 1           with more breast bones (doaxmod.py bust-rig): how much the extra bones move on their own
+//                               (they wobble, lag and spring back); 0 they only follow the game's 18 points
 // "bust_physics = none" gives a girl her own physics back over a mod's. The jiggle and physics are served by
 // runtime/mods.c (body_physics), as her costumes' _YWRK.ywrk presets.
 //
@@ -34,6 +38,7 @@
 #include <dirent.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,16 +56,18 @@ static const struct { const char *key; float lo, hi; } BODY_KEYS[BODY_NVALUES] =
     [BODY_THIGH_SIZE] = {"thigh_size", 0.7f, 2.0f},   [BODY_THIGH_JIGGLE] = {"thigh_jiggle", 0, 2},
     [BODY_ARM_SIZE] = {"arm_size", 0.7f, 2.0f},       [BODY_CALF_SIZE] = {"calf_size", 0.7f, 2.0f},
     [BODY_WAIST_SIZE] = {"waist_size", 0.7f, 1.8f},   [BODY_BUST_WEIGHT] = {"bust_weight", 0.5f, 3},
-    [BODY_BUST_CONTACT] = {"bust_contact", 0, 1},
+    [BODY_BUST_CONTACT] = {"bust_contact", 0, 1},    [BODY_BUST_FIRMNESS] = {"bust_firmness", 0, 3},
+    [BODY_BUST_SOFTNESS] = {"bust_softness", 0, 2},
 };
 
 static BodySettings g_body[16];
 static int g_nbody;
 
-// The girls' character ids (CharacterSlot +0x4; 0 is the owner): 2-12 in the order of their packages (00, 00DLC0002 ...
-// 00DLC0011). Checked in game: Kasumi 2, Hitomi 8 and Momiji 9.
+// The girls' character ids (CharacterSlot +0x4; 0 is the owner): 2-12, nearly the order of their packages (00,
+// 00DLC0002 ... 00DLC0011), but Honoka is 3 and Marie Rose 4 (her package comes first). Checked in game: Kasumi 2,
+// Marie Rose 4 (picked on the character select: "character id 4"), Hitomi 8 and Momiji 9.
 static const struct { const char *code, *name; uint32_t id; } GIRL_IDS[] = {
-    {"KAS", "Kasumi", 2}, {"MAR", "Marie Rose", 3}, {"HON", "Honoka", 4}, {"AYA", "Ayane", 5}, {"NYO", "Nyotengu", 6},
+    {"KAS", "Kasumi", 2}, {"MAR", "Marie Rose", 4}, {"HON", "Honoka", 3}, {"AYA", "Ayane", 5}, {"NYO", "Nyotengu", 6},
     {"KOK", "Kokoro", 7}, {"HTM", "Hitomi", 8}, {"MOM", "Momiji", 9}, {"HEL", "Helena", 10}, {"MIS", "Misaki", 11},
     {"LEI", "Leifang", 12},
 };
@@ -387,6 +394,12 @@ static int soft_part(Shape *s, const char *base_name, const char *pts, float siz
         for (int k = 0; k < 3; k++) M[r * 3 + k] = (r == k ? f : 0) + (size - f) * d[r] / len * d[k] / len;
     about(M, c, A);
     for (int k = 0; k < n; k++) put(s, list[k], A), s->moved[list[k]] = true;
+    char ex[64];  // (a costume rigged with more breast bones, doaxmod.py bust-rig: OPT_bstx_Left03_07 ...)
+    snprintf(ex, sizeof ex, "OPT_bstx_%s", pts + strlen("OPT_ywrk_"));
+    for (uint32_t i = 0; i < s->nodes; i++) {
+        const uint8_t *no = entry(s->nl, i);
+        if (no && !strncmp((const char *)no + 0x50, ex, strlen(ex))) put(s, (int)i, A), s->moved[i] = true;
+    }
     put(s, base, A);
     want_collider(s, base, COL_SOFT, size, f);
     if (size > 1) {  // (half each side: how much further its furthest point reaches, along its direction)
@@ -662,21 +675,313 @@ static int shape(uint8_t *m, const BodySettings *b, char *missing, size_t nmissi
 // frame's push back from them fed it into the physics, which ran away). A character is known by her resources record
 // (Character +0x8, the one rt_body_files sees); her breasts' bones by the costume model's node numbers (the bone
 // matrices' order), noted after her size is put on.
+// The arms as drawn: the vertices of her body mesh that follow the arms (ArmMesh, arm_mesh_build), skinned on the CPU
+// each frame as the GPU skins them (arm_mesh_skin), for the breasts to meet (arm_contact). See arm_mesh_build.
+typedef struct {
+    float p[3], nrm[3];  // (its place and normal in the model's space, the bind pose)
+    uint8_t slot[4];     // (its bones: slots in ArmMesh.node)
+    float wt[4];
+} ArmVert;
+typedef struct {
+    const uint8_t *model;
+    int n, nnodes, ncand;
+    int node[96];
+    ArmVert *v;
+    float (*now)[6];  // (this frame: place, normal)
+    int *cand;        // (this frame: the ones near the breasts)
+    bool live;
+} ArmMesh;
+
+#define EXT_MAX 64  // (extra bones a breast: doaxmod.py bust-rig gives up to 53)
+#define EXT_NB 12   // (an extra bone's neighbours, at most)
 typedef struct {
     uint64_t res;
     int base[2], pts[2][24], npts[2];
     float dir[2][3];        // (the breast's direction from its base, in the base's own frame)
     float local[2][24][3];  // (each point's rest place, in its base's frame)
     float inner[2][24];     // (1: the point nearest the other breast in the bind pose, 0: the furthest)
-    float k, contact;
+    float k, contact, firm;
     int arm[2][3];      // (each side's upper arm, forearm and hand joints: MOT08_LeftArm, MOT04_LeftForeArm ...)
-    float arm_r[3];     // (their radii: upper arm, forearm, hand)
-    float margin;       // (how far the skin reaches beyond a breast point)
-    int pushes, updates, arm_pushes;
+    float arm_r[3][2];  // (their radii at each end: upper arm, forearm, hand)
+    // (the arms' contact, made smooth: each breast's point pairs that are neighbours in the bind pose, whose middles are
+    // tested too; how much a point's push is shared with each other point, by their distance; the pushes as put on
+    // last frame)
+    uint8_t edge[2][128][2];
+    int nedge[2];
+    float share[2][24][24];
+    float held[2][24][3];
+    // (a costume rigged with more breast bones (doaxmod.py bust-rig): each extra bone, OPT_bstx_<side><a>_<b>, and the
+    // slots of its two points in pts; how far it sits from the base in the bind pose; its push as put on last frame)
+    int num[2][24];
+    int ext[2][EXT_MAX][3], next[2];
+    float ext_rest[2][EXT_MAX], ext_held[2][EXT_MAX][3];
+    // (the extra bones' own physics: each one's neighbours (extra bones sharing a point), its place and speed, where
+    // its target was last update; when that was)
+    int ext_nb[2][EXT_MAX][EXT_NB], ext_nnb[2][EXT_MAX];
+    float ext_x[2][EXT_MAX][3], ext_v[2][EXT_MAX][3], ext_tgt[2][EXT_MAX][3], soft;
+    bool ext_live;
+    uint64_t ext_time;
+    ArmMesh *am;  // (the arms as drawn; NULL: the capsules)
+    int pushes, updates, arm_pushes, stage_hits;
+    uint64_t mats_now;  // (her bone matrices, as the soft body's update last had them)
+    int nodes_total;    // (her costume model's node count)
+    float size;  // (bust_size, at least 1)
     float most_push;
 } Weight;
 static Weight g_weight[32];
 static pthread_mutex_t g_weight_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void arm_mesh_free(Weight *w) {
+    if (!w->am) return;
+    free(w->am->v), free(w->am->now), free(w->am->cand), free(w->am);
+    w->am = NULL;
+}
+
+static float half_f(uint16_t h) {
+    uint32_t sgn = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31, m = h & 0x3ff, f;
+    if (!e) {
+        if (!m) f = sgn;
+        else {  // (subnormal)
+            e = 113;
+            while (!(m & 0x400)) m <<= 1, e--;
+            f = sgn | e << 23 | (m & 0x3ff) << 13;
+        }
+    } else if (e == 31) f = sgn | 0x7f800000u | m << 13;
+    else f = sgn | (e + 112) << 23 | m << 13;
+    float r;
+    memcpy(&r, &f, 4);
+    return r;
+}
+
+static bool guest_ok(uint64_t a, uint64_t n) { return a >= 0x7000000000ull && a + n <= 0x7320000000ull && a + n > a; }
+
+// The arm mesh: in her costume model's body object (WGT_body..., the one with the most vertices), the vertices whose
+// bone weights are 80 % or more on an arm (the upper arm's bone and everything under it: forearm, hand, fingers, twist
+// and joint helpers), but none within 3 cm of a breast point in the bind pose (the armpit's skin, beside the breast
+// already). Its vertex buffers: the TMCL the game loaded, at the LHeader chunk's +0x38 plus its section 1 offset plus
+// VtxLay's offset for the buffer; each object's declarations (MdlGeo object +0x28: +0xc buffer, +0x14 vertex count,
+// +0x44 stride, +0x48 element count, elements from +0x58, 8 bytes: +2 offset, +4 type, +6 usage, +7 index; usage 0
+// place (3 floats), 3 normal (4 halves), 1 weights and 2 bones (4 halves, 4 bytes; three sets)), its vertices in its
+// node's space (GlblMtx), its bone numbers in its palette (its NodeObj). The four strongest bones a vertex has are kept.
+static void arm_mesh_build(Weight *w, const uint8_t *m) {
+    const uint8_t *nl = chunk(m, "NodeLay"), *gm = chunk(m, "GlblMtx"), *hl = chunk(m, "HieLay");
+    const uint8_t *mg = chunk(m, "MdlGeo"), *vl = chunk(m, "VtxLay"), *lh = chunk(m, "LHeader");
+    if (!nl || !gm || !hl || !mg || !vl || !lh || w->arm[0][0] < 0 || w->arm[1][0] < 0) return;
+    uint32_t nodes = rd32(nl + 0x14);
+    if (nodes > 4096) return;
+    uint64_t tmcl = *(const uint64_t *)(lh + 0x38);
+    uint32_t sec1 = rd32(lh + rd32(lh + 0x20) + 4);
+    if (!guest_ok(tmcl, 16)) return;
+    int8_t *armside = calloc(nodes, 1);  // (each node: 1 left arm, 2 right, 0 neither)
+    for (uint32_t i = 0; i < nodes; i++)
+        for (int32_t q = (int32_t)i, hops = 0; q >= 0 && (uint32_t)q < nodes && hops < 64; hops++) {
+            if (q == w->arm[0][0]) { armside[i] = 1; break; }
+            if (q == w->arm[1][0]) { armside[i] = 2; break; }
+            const uint8_t *h = entry(hl, (uint32_t)q);
+            int32_t par;
+            if (!h) break;
+            memcpy(&par, h + 0x40, 4);
+            q = par;
+        }
+    // (the body object: the WGT_body... one with the most vertices, and its palette)
+    uint32_t nobj = rd32(mg + 0x14);
+    int best = -1, best_n = 0, onode = -1;
+    const uint32_t *pal = NULL;
+    uint32_t npal = 0;
+    for (uint32_t oi = 0; oi < nobj && oi < 64; oi++) {
+        const uint8_t *ob = entry(mg, oi);
+        if (!ob || strncmp((const char *)ob + 0x60, "WGT_body", 8)) continue;
+        const uint8_t *gd = rd32(ob + 0x28) ? ob + rd32(ob + 0x28) : NULL;
+        int n = 0;
+        for (uint32_t d = 0; gd && d < rd32(gd + 0x14) && d < 16; d++)
+            if (entry(gd, d)) n += (int)rd32(entry(gd, d) + 0x14);
+        if (n > best_n) best = (int)oi, best_n = n;
+    }
+    for (uint32_t i = 0; best >= 0 && i < nodes && !pal; i++) {
+        const uint8_t *no = entry(nl, i);
+        uint32_t size = rd32(no + 0x10), at = 0x50 + ((uint32_t)strlen((const char *)no + 0x50) + 1 + 15) / 16 * 16;
+        uint32_t blk = at + 4 <= size ? rd32(no + at) : 0;
+        if (blk && blk + 0x60 <= size && rd32(no + blk) == (uint32_t)best)
+            onode = (int)i, npal = rd32(no + blk + 4), pal = (const uint32_t *)(no + blk + 0x60);
+    }
+    if (best < 0 || !pal || npal > 255) { free(armside); return; }
+    const float *OW = (const float *)entry(gm, (uint32_t)onode);
+    ArmMesh *am = calloc(1, sizeof *am);
+    am->model = m;
+    int cap = 4096;
+    am->v = malloc(sizeof *am->v * (size_t)cap);
+    const uint8_t *ob = entry(mg, (uint32_t)best), *gd = ob + rd32(ob + 0x28);
+    for (uint32_t d = 0; d < rd32(gd + 0x14) && d < 16; d++) {
+        const uint8_t *dc = entry(gd, d);
+        if (!dc) continue;
+        uint32_t buf = rd32(dc + 0xc), nv = rd32(dc + 0x14), stride = rd32(dc + 0x44), ne = rd32(dc + 0x48);
+        int epos = -1, enrm = -1, ewt[3] = {-1, -1, -1}, ejt[3] = {-1, -1, -1};
+        int tnrm = 0, twt = 0;
+        for (uint32_t e = 0; e < ne && e < 24; e++) {
+            const uint8_t *el = dc + 0x58 + 8 * e;
+            uint16_t off, type;
+            memcpy(&off, el + 2, 2), memcpy(&type, el + 4, 2);
+            uint8_t usage = el[6], index = el[7];
+            if (usage == 0 && index == 0 && type == 2) epos = off;
+            if (usage == 3 && index == 0) enrm = off, tnrm = type;
+            if (usage == 1 && index < 3) ewt[index] = off, twt = type;
+            if (usage == 2 && index < 3 && type == 5) ejt[index] = off;
+        }
+        if (epos < 0 || ewt[0] < 0 || ejt[0] < 0 || twt != 11 || (enrm >= 0 && tnrm != 11)) continue;
+        uint64_t vb = tmcl + sec1 + rd32(vl + rd32(vl + 0x20) + 4 * buf);
+        if (!guest_ok(vb, (uint64_t)nv * stride)) continue;
+        for (uint32_t v = 0; v < nv; v++) {
+            const uint8_t *vx = (const uint8_t *)(uintptr_t)(vb + (uint64_t)v * stride);
+            float bw[12], tot = 0, armw = 0;
+            int bn[12], side = 0;
+            for (int k = 0; k < 3; k++)
+                for (int j = 0; j < 4; j++) {
+                    int q = k * 4 + j;
+                    uint16_t h;
+                    if (ewt[k] < 0 || ejt[k] < 0) { bw[q] = 0, bn[q] = 0; continue; }
+                    memcpy(&h, vx + ewt[k] + 2 * j, 2);
+                    bw[q] = half_f(h), bn[q] = vx[ejt[k] + j] < npal ? (int)pal[vx[ejt[k] + j]] : -1;
+                    if (bw[q] <= 0 || bn[q] < 0 || (uint32_t)bn[q] >= nodes) { bw[q] = 0; continue; }
+                    tot += bw[q];
+                    if (armside[bn[q]]) armw += bw[q], side = armside[bn[q]];
+                }
+            if (tot <= 0 || armw < 0.8f * tot) continue;
+            float lp[3], P[3], N[3] = {0, 0, 0};
+            memcpy(lp, vx + epos, 12);
+            for (int ax = 0; ax < 3; ax++) P[ax] = lp[0] * OW[ax] + lp[1] * OW[4 + ax] + lp[2] * OW[8 + ax] + OW[12 + ax];
+            bool near = false;  // (beside a breast point already: the armpit)
+            for (int sd = 0; sd < 2 && !near; sd++)
+                for (int i = 0; i < w->npts[sd] && !near; i++) {
+                    const float *g = (const float *)entry(gm, (uint32_t)w->pts[sd][i]);
+                    float d2 = 0;
+                    for (int ax = 0; ax < 3; ax++) d2 += (P[ax] - g[12 + ax]) * (P[ax] - g[12 + ax]);
+                    near = d2 < 0.03f * 0.03f;
+                }
+            if (near) continue;
+            if (enrm >= 0) {
+                float ln[3], l = 0;
+                for (int ax = 0; ax < 3; ax++) {
+                    uint16_t h;
+                    memcpy(&h, vx + enrm + 2 * ax, 2);
+                    ln[ax] = half_f(h);
+                }
+                for (int ax = 0; ax < 3; ax++) N[ax] = ln[0] * OW[ax] + ln[1] * OW[4 + ax] + ln[2] * OW[8 + ax], l += N[ax] * N[ax];
+                l = sqrtf(l);
+                for (int ax = 0; ax < 3; ax++) N[ax] = l > 1e-6f ? N[ax] / l : 0;
+            }
+            if (am->n >= cap) {
+                cap *= 2;
+                ArmVert *nv2 = realloc(am->v, sizeof *am->v * (size_t)cap);
+                if (!nv2) break;
+                am->v = nv2;
+            }
+            ArmVert *a = &am->v[am->n];
+            memset(a, 0, sizeof *a);
+            memcpy(a->p, P, 12), memcpy(a->nrm, N, 12);
+            for (int t = 0; t < 4; t++) {  // (the four strongest)
+                int bi = -1;
+                for (int q = 0; q < 12; q++)
+                    if (bw[q] > 0 && (bi < 0 || bw[q] > bw[bi])) bi = q;
+                if (bi < 0) break;
+                int sl = -1;
+                for (int z = 0; z < am->nnodes; z++)
+                    if (am->node[z] == bn[bi]) sl = z;
+                if (sl < 0 && am->nnodes < 96) sl = am->nnodes, am->node[am->nnodes++] = bn[bi];
+                if (sl < 0) break;
+                a->slot[t] = (uint8_t)sl, a->wt[t] = bw[bi];
+                bw[bi] = 0;
+            }
+            float ws = a->wt[0] + a->wt[1] + a->wt[2] + a->wt[3];
+            for (int t = 0; t < 4 && ws > 0; t++) a->wt[t] /= ws;
+            (void)side;
+            am->n++;
+        }
+    }
+    free(armside);
+    if (am->n < 50) {
+        LOG("[body] her arms as drawn: only %d vertices found, the capsules instead\n", am->n);
+        free(am->v), free(am);
+        return;
+    }
+    am->now = malloc(sizeof *am->now * (size_t)am->n);
+    am->cand = malloc(sizeof *am->cand * (size_t)am->n);
+    w->am = am;
+    LOG("[body] her arms as drawn: %d vertices on %d bones\n", am->n, am->nnodes);
+}
+
+// Each frame: the arm vertices where the GPU will draw them (each bone's inverse bind times its matrix now, blended by
+// the weights), and the ones near the breasts (within the box round both breasts' points, 6 cm larger) to test.
+static void arm_mesh_skin(Weight *w, uint64_t mats) {
+    ArmMesh *am = w->am;
+    if (!am) return;
+    am->live = false;
+    const uint8_t *bo = chunk(am->model, "BnOfsMtx");
+    if (!bo) return;
+    float S[96][16];
+    for (int z = 0; z < am->nnodes; z++) {
+        const float *Bn = (const float *)entry(bo, (uint32_t)am->node[z]);
+        if (!Bn) return;
+        mat_mul(Bn, (const float *)(uintptr_t)(mats + (uint64_t)am->node[z] * 0x40), S[z]);
+    }
+    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+    for (int side = 0; side < 2; side++)
+        for (int i = 0; i < w->npts[side]; i++) {
+            const float *t = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][i] * 0x40) + 12;
+            for (int ax = 0; ax < 3; ax++) lo[ax] = fminf(lo[ax], t[ax] - 0.06f), hi[ax] = fmaxf(hi[ax], t[ax] + 0.06f);
+        }
+    am->ncand = 0;
+    for (int i = 0; i < am->n; i++) {
+        const ArmVert *a = &am->v[i];
+        float P[3] = {0, 0, 0}, N[3] = {0, 0, 0}, l = 0;
+        for (int t = 0; t < 4 && a->wt[t] > 0; t++) {
+            const float *M = S[a->slot[t]];
+            for (int ax = 0; ax < 3; ax++) {
+                P[ax] += a->wt[t] * (a->p[0] * M[ax] + a->p[1] * M[4 + ax] + a->p[2] * M[8 + ax] + M[12 + ax]);
+                N[ax] += a->wt[t] * (a->nrm[0] * M[ax] + a->nrm[1] * M[4 + ax] + a->nrm[2] * M[8 + ax]);
+            }
+        }
+        for (int ax = 0; ax < 3; ax++) l += N[ax] * N[ax];
+        l = sqrtf(l);
+        float *o = am->now[i];
+        for (int ax = 0; ax < 3; ax++) o[ax] = P[ax], o[3 + ax] = l > 1e-6f ? N[ax] / l : 0;
+        if (P[0] >= lo[0] && P[0] <= hi[0] && P[1] >= lo[1] && P[1] <= hi[1] && P[2] >= lo[2] && P[2] <= hi[2])
+            am->cand[am->ncand++] = i;
+    }
+    am->live = true;
+}
+
+// A breast point against the arms as drawn: its three nearest arm vertices (within 6 cm); their places and normals
+// blended (the nearer, the more); behind that surface (inside the arm), pushed out along it by how far. dir: the way
+// out of the arm there (for the points near it to wrap round). False when it isn't near an arm.
+static bool arm_mesh_query(const ArmMesh *am, const float *p, float *push, float *dir) {
+    int nb[3] = {-1, -1, -1};
+    float nd[3] = {1e9f, 1e9f, 1e9f};
+    for (int c = 0; c < am->ncand; c++) {
+        const float *v = am->now[am->cand[c]];
+        float d2 = (p[0] - v[0]) * (p[0] - v[0]) + (p[1] - v[1]) * (p[1] - v[1]) + (p[2] - v[2]) * (p[2] - v[2]);
+        if (d2 >= nd[2]) continue;
+        int k = 2;
+        while (k > 0 && d2 < nd[k - 1]) nd[k] = nd[k - 1], nb[k] = nb[k - 1], k--;
+        nd[k] = d2, nb[k] = am->cand[c];
+    }
+    if (nb[0] < 0 || nd[0] > 0.06f * 0.06f) return false;
+    float V[3] = {0, 0, 0}, N[3] = {0, 0, 0}, ws = 0, nl = 0;
+    for (int k = 0; k < 3 && nb[k] >= 0; k++) {
+        const float *v = am->now[nb[k]];
+        float wgt = 1 / (sqrtf(nd[k]) + 0.002f);
+        for (int ax = 0; ax < 3; ax++) V[ax] += wgt * v[ax], N[ax] += wgt * v[3 + ax];
+        ws += wgt;
+    }
+    for (int ax = 0; ax < 3; ax++) V[ax] /= ws, nl += N[ax] * N[ax];
+    nl = sqrtf(nl);
+    if (nl < 0.3f * ws) memcpy(N, am->now[nb[0]] + 3, 12), nl = 1;  // (normals that cancel: the nearest's)
+    else for (int ax = 0; ax < 3; ax++) N[ax] /= nl;
+    if (dir) memcpy(dir, N, 12);
+    float depth = (p[0] - V[0]) * N[0] + (p[1] - V[1]) * N[1] + (p[2] - V[2]) * N[2];
+    if (depth < 0 && push)
+        for (int ax = 0; ax < 3; ax++) push[ax] -= depth * N[ax];
+    return true;
+}
 
 static int model_node(const uint8_t *nl, uint32_t nodes, const char *name) {
     for (uint32_t i = 0; i < nodes; i++) {
@@ -686,24 +991,42 @@ static int model_node(const uint8_t *nl, uint32_t nodes, const char *name) {
     return -1;
 }
 
+static bool model_rigged(const uint8_t *m) {  // (doaxmod.py bust-rig gave it extra breast bones)
+    const uint8_t *nl = m ? chunk(m, "NodeLay") : NULL;
+    for (uint32_t i = 0; nl && i < rd32(nl + 0x14) && i < 4096; i++) {
+        const uint8_t *no = entry(nl, i);
+        if (no && !strncmp((const char *)no + 0x50, "OPT_bstx_", 9)) return true;
+    }
+    return false;
+}
+
 static void weight_register(uint64_t resources, const BodySettings *b) {
-    float k = b ? 0.35f * (b->v[BODY_BUST_WEIGHT] - 1) : 0;
+    // (a girl with no settings: as she is, all 1; still registered when her costume is rigged (doaxmod.py bust-rig):
+    // its extra bones must be filled for the drawing (rt_body_palette) and get their physics, whatever her settings)
+    static BodySettings as_is;
+    if (!as_is.v[0])
+        for (int i = 0; i < BODY_NVALUES; i++) as_is.v[i] = 1;
+    if (!b) b = &as_is;
+    const uint8_t *model0 = (const uint8_t *)(uintptr_t)*(uint64_t *)(uintptr_t)resources;
+    bool rigged = model0 && !strncmp((const char *)model0, "TMC", 4) && model_rigged(model0);
+    float k = 0.35f * (b->v[BODY_BUST_WEIGHT] - 1);
     if (k > 0.7f) k = 0.7f;
     if (k < -0.3f) k = -0.3f;
     // (contact: for a bigger or heavier bust; as she is, the game's own breasts don't meet)
-    float contact = b && (b->v[BODY_BUST_SIZE] > 1.004f || fabsf(k) >= 0.005f) ? b->v[BODY_BUST_CONTACT] : 0;
+    float contact = b->v[BODY_BUST_SIZE] > 1.004f || fabsf(k) >= 0.005f ? b->v[BODY_BUST_CONTACT] : 0;
     pthread_mutex_lock(&g_weight_lock);
     Weight *w = NULL;
     for (int i = 0; i < 32 && !w; i++)
         if (g_weight[i].res == resources) w = &g_weight[i];
-    if (fabsf(k) < 0.005f && contact < 0.005f) {  // (as she is: forget her)
-        if (w) memset(w, 0, sizeof *w);
+    if (fabsf(k) < 0.005f && contact < 0.005f && !rigged) {  // (as she is: forget her)
+        if (w) arm_mesh_free(w), memset(w, 0, sizeof *w);
         pthread_mutex_unlock(&g_weight_lock);
         return;
     }
     for (int i = 0; i < 32 && !w; i++)
         if (!g_weight[i].res) w = &g_weight[i];
     if (!w) w = &g_weight[resources / 64 % 32];
+    arm_mesh_free(w);
     memset(w, 0, sizeof *w);
     const uint8_t *m = (const uint8_t *)(uintptr_t)*(uint64_t *)(uintptr_t)resources;
     const uint8_t *nl = m ? chunk(m, "NodeLay") : NULL, *gm = m ? chunk(m, "GlblMtx") : NULL;
@@ -733,28 +1056,99 @@ static void weight_register(uint64_t resources, const BodySettings *b) {
                                                         : 0;
             w->inner[side][n] = fabsf(p[12]);  // (how far from her middle, x = 0; made 1..0 below)
             lo = fminf(lo, w->inner[side][n]), hi = fmaxf(hi, w->inner[side][n]);
+            w->num[side][n] = atoi(nm + pl);
             w->pts[side][n++] = (int)i;
         }
         float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         if (n < 4 || len < 1e-5f) continue;
         for (int i = 0; i < n; i++) w->inner[side][i] = hi - lo > 1e-5f ? (hi - w->inner[side][i]) / (hi - lo) : 1;
+        // (neighbours: each point's five nearest, in the bind pose after the size; a push is shared by
+        // exp(-d^2 / 2 s^2), s twice the mean distance to a nearest neighbour)
+        float nn = 0, dist[24][24];
+        for (int i = 0; i < n; i++) {
+            float m = 1e9f;
+            for (int j = 0; j < n; j++) {
+                float d2 = 0;
+                for (int r = 0; r < 3; r++)
+                    d2 += (w->local[side][i][r] - w->local[side][j][r]) * (w->local[side][i][r] - w->local[side][j][r]);
+                dist[i][j] = sqrtf(d2);
+                if (j != i) m = fminf(m, dist[i][j]);
+            }
+            nn += m / (float)n;
+        }
+        float sg = fmaxf(2.0f * nn, 0.005f);
+        w->nedge[side] = 0;
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) w->share[side][i][j] = j == i ? 1 : expf(-dist[i][j] * dist[i][j] / (2 * sg * sg));
+            for (int pick = 0; pick < 5; pick++) {  // (its five nearest, each pair once)
+                int best = -1;
+                for (int j = 0; j < n; j++) {
+                    if (j == i) continue;
+                    int rank = 0;
+                    for (int q = 0; q < n; q++) rank += q != i && dist[i][q] < dist[i][j];
+                    if (rank == pick) best = j;
+                }
+                bool dup = best < 0;
+                for (int e = 0; e < w->nedge[side] && !dup; e++)
+                    dup = (w->edge[side][e][0] == best && w->edge[side][e][1] == i) ||
+                          (w->edge[side][e][0] == i && w->edge[side][e][1] == best);
+                if (!dup && w->nedge[side] < 128)
+                    w->edge[side][w->nedge[side]][0] = (uint8_t)i, w->edge[side][w->nedge[side]++][1] = (uint8_t)best;
+            }
+        }
         for (int r = 0; r < 3; r++)
             w->dir[side][r] = row2[r] > 1e-12f ? (d[0] * g[r * 4] + d[1] * g[r * 4 + 1] + d[2] * g[r * 4 + 2]) /
                                                      (len * sqrtf(row2[r]))
                                                : 0;
         w->base[side] = base, w->npts[side] = n;
+        char ex[64];
+        snprintf(ex, sizeof ex, "OPT_bstx_%s", side ? "Right" : "Left");
+        size_t el = strlen(ex);
+        w->next[side] = 0;
+        for (uint32_t i = 0; i < nodes && w->next[side] < EXT_MAX; i++) {
+            const uint8_t *no = entry(nl, i);
+            const char *nm = no ? (const char *)no + 0x50 : "";
+            int a = -1, b2 = -1, sa = -1, sb = -1;
+            if (strncmp(nm, ex, el) || sscanf(nm + el, "%d_%d", &a, &b2) != 2) continue;
+            for (int k = 0; k < n; k++) sa = w->num[side][k] == a ? k : sa, sb = w->num[side][k] == b2 ? k : sb;
+            if (sa < 0 || sb < 0) continue;
+            int *e = w->ext[side][w->next[side]];
+            e[0] = (int)i, e[1] = sa, e[2] = sb;
+            float mid[3], l2 = 0;
+            for (int r = 0; r < 3; r++) mid[r] = (w->local[side][sa][r] + w->local[side][sb][r]) * .5f, l2 += mid[r] * mid[r];
+            w->ext_rest[side][w->next[side]++] = sqrtf(l2);
+        }
+        for (int k = 0; k < w->next[side]; k++)  // (neighbours: the extra bones that share a point with it)
+            for (int j = 0; j < w->next[side] && w->ext_nnb[side][k] < EXT_NB; j++)
+                if (j != k && (w->ext[side][j][1] == w->ext[side][k][1] || w->ext[side][j][1] == w->ext[side][k][2] ||
+                               w->ext[side][j][2] == w->ext[side][k][1] || w->ext[side][j][2] == w->ext[side][k][2]))
+                    w->ext_nb[side][k][w->ext_nnb[side][k]++] = j;
     }
     static const char *const ARM[2][3] = {{"MOT08_LeftArm", "MOT04_LeftForeArm", "MOT05_LeftHand"},
                                           {"MOT14_RightArm", "MOT10_RightForeArm", "MOT11_RightHand"}};
     for (int a = 0; a < 2; a++)
         for (int j = 0; j < 3; j++) w->arm[a][j] = nl && nodes <= 4096 ? model_node(nl, nodes, ARM[a][j]) : -1;
-    float t = b ? b->v[BODY_ARM_SIZE] : 1;  // (Kasumi's: about 4.2 cm round the upper arm, 3.3 the forearm)
-    w->arm_r[0] = 0.042f * t, w->arm_r[1] = 0.033f * t, w->arm_r[2] = 0.025f * t;
-    w->margin = 0.018f * (b ? fmaxf(1, b->v[BODY_BUST_SIZE]) : 1);
+    // (the arm as drawn, measured on Kasumi's body mesh in the bind pose, KAS_KAS_BI_03_A: the median distance of
+    // the vertices skinned to each part from its bone line, from its upper end to its lower: upper arm 4.9 to 3.7 cm,
+    // forearm 3.9 to 2.5 cm; the hand flat, about 1.5 cm thick. Another girl's by her upper arm's length (Kasumi's
+    // 24 cm), and arm_size. The breast points are on the skin (it reaches -0.3 to +0.3 cm beyond them), so no more
+    // is added for the breast)
+    float t = b ? b->v[BODY_ARM_SIZE] : 1, len = 0;
+    const float *ga = gm && w->arm[0][0] >= 0 ? (const float *)entry(gm, (uint32_t)w->arm[0][0]) : NULL;
+    const float *ge = gm && w->arm[0][1] >= 0 ? (const float *)entry(gm, (uint32_t)w->arm[0][1]) : NULL;
+    for (int ax = 0; ga && ge && ax < 3; ax++) len += (ge[12 + ax] - ga[12 + ax]) * (ge[12 + ax] - ga[12 + ax]);
+    len = sqrtf(len);
+    t *= len > 0.1f && len < 0.4f ? len / 0.24f : 1;
+    static const float R[3][2] = {{0.049f, 0.037f}, {0.039f, 0.025f}, {0.016f, 0.016f}};
+    for (int j = 0; j < 3; j++) w->arm_r[j][0] = R[j][0] * t, w->arm_r[j][1] = R[j][1] * t;
     if (w->npts[0] || w->npts[1]) {
-        w->res = resources, w->k = k, w->contact = contact;
-        LOG("[body] bust weight %.2f (pull %.2f), contact %.2f: %d + %d soft-body points, arms %s\n",
-            b->v[BODY_BUST_WEIGHT], k, contact, w->npts[0], w->npts[1],
+        w->size = fmaxf(1, b->v[BODY_BUST_SIZE]);
+        w->soft = b->v[BODY_BUST_SOFTNESS];
+        w->nodes_total = (int)nodes;
+        w->res = resources, w->k = k, w->contact = contact, w->firm = fminf(0.9f, 0.3f * b->v[BODY_BUST_FIRMNESS]);
+        arm_mesh_build(w, m);
+        LOG("[body] bust weight %.2f (pull %.2f), contact %.2f: %d + %d soft-body points (+ %d + %d more bones), arms %s\n",
+            b->v[BODY_BUST_WEIGHT], k, contact, w->npts[0], w->npts[1], w->next[0], w->next[1],
             w->arm[0][2] >= 0 && w->arm[1][2] >= 0 && w->arm[0][0] >= 0 && w->arm[1][0] >= 0 ? "found" : "not found");
     }
     pthread_mutex_unlock(&g_weight_lock);
@@ -816,51 +1210,387 @@ static void bust_contact(Weight *w, uint64_t mats) {
     w->pushes++;
 }
 
-// The arms: each breast point is kept out of the arms by the arm's radius and the skin beyond the point, the breast
-// giving way (pressed in where an arm lies on it); capsules from the shoulder joint to the elbow, the elbow to the
-// wrist, and the wrist 8 cm on. A point the arm has gone past (on the arm's far side from its breast's base) is put
-// back on the base's side.
-static int bust_arms(Weight *w, uint64_t mats) {
-    int pushed = 0;
+// The arms: a breast gives way where an arm lies on it, flowing round it. The arm is three tapered capsules a side,
+// the size of the arm as drawn: the shoulder joint to the elbow, the elbow to the wrist, and the wrist 8 cm on. So that it looks smooth rather than jagged:
+//  - more places are tested than the 18 points: also three along each pair of neighbouring points (each point's five
+//    nearest: about 200 places a breast); such a place's push moves both its points, the nearer one fully;
+//  - a push is straight out from the arm, by just enough to leave the capsule (the breast wraps round the arm; a
+//    first version pushed toward the breast's base instead, which pulled what hangs past the arm back through it and
+//    flattened the whole breast);
+//  - firmness: part of the push (the pushes' mean, the deeper ones counting more; 30 % times bust_firmness) moves the
+//    whole breast; the rest squashes it;
+//  - squashing goes as far as a fifth: no point comes nearer its breast's base than 20 % of its distance in the bind
+//    pose (a breast can be pressed to about a fifth of its depth, never through her chest); the rest makes a hollow that wraps the arm: the points near a pushed one take a share of it
+//    (exp(-d^2 / 2 s^2), s twice the points' spacing; the largest share, not the sum), each straight out from the arm
+//    where it is, so the surface curves round the arm's shape rather than dimpling one way;
+//  - and eased in time: 65 % of the way to the new push each frame while pressing deeper, 35 % while letting go.
+static void arm_push(const float *p, const float *P, const float *Q, const float *B, const float *r, float *out) {
+    float u[3], uu = 0, f = 0, v[3], d = 0;
+    for (int ax = 0; ax < 3; ax++) u[ax] = Q[ax] - P[ax], uu += u[ax] * u[ax];
+    for (int ax = 0; ax < 3; ax++) f += (p[ax] - P[ax]) * u[ax];
+    f = uu > 1e-8f ? fminf(1, fmaxf(0, f / uu)) : 0;
+    for (int ax = 0; ax < 3; ax++) v[ax] = p[ax] - (P[ax] + f * u[ax]), d += v[ax] * v[ax];
+    d = sqrtf(d);
+    float lim = r[0] + f * (r[1] - r[0]);  // (tapering from one end to the other)
+    if (d >= lim) return;
+    if (d < 1e-4f) {  // (on the arm's line: toward the breast's base)
+        for (int ax = 0; ax < 3; ax++) v[ax] = B[ax] - p[ax];
+        d = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (d < 1e-5f) return;
+        for (int ax = 0; ax < 3; ax++) out[ax] += v[ax] / d * lim;
+        return;
+    }
+    for (int ax = 0; ax < 3; ax++) out[ax] += v[ax] / d * (lim - d);
+}
+
+// (the way straight out from the nearest arm capsule at p: where a point near a pressed one moves, so the breast
+// curves round the arm)
+static bool arm_away(const float *p, const float (*J)[4][3], const bool *arm, float *dir) {
+    float best = 1e9f;
+    for (int a = 0; a < 2; a++)
+        for (int seg = 0; seg < 3 && arm[a]; seg++) {
+            const float *P = J[a][seg], *Q = J[a][seg + 1];
+            float u[3], uu = 0, f = 0, v[3], d = 0;
+            for (int ax = 0; ax < 3; ax++) u[ax] = Q[ax] - P[ax], uu += u[ax] * u[ax];
+            for (int ax = 0; ax < 3; ax++) f += (p[ax] - P[ax]) * u[ax];
+            f = uu > 1e-8f ? fminf(1, fmaxf(0, f / uu)) : 0;
+            for (int ax = 0; ax < 3; ax++) v[ax] = p[ax] - (P[ax] + f * u[ax]), d += v[ax] * v[ax];
+            d = sqrtf(d);
+            if (d < best && d > 1e-4f) {
+                best = d;
+                for (int ax = 0; ax < 3; ax++) dir[ax] = v[ax] / d;
+            }
+        }
+    return best < 1e8f;
+}
+
+// The extra breast bones (a costume rigged by doaxmod.py bust-rig): each at the middle of its two points as they now are
+// (after the weight, the contact and the arms), turned halfway between them; then pressed by the arms on its own, as
+// the points are (straight out of the arm, eased, no nearer the base than a fifth of its distance), so the breast takes
+// finer shapes than its 18 points could. The game's physics doesn't know them: they follow the points.
+static void arm_joints(Weight *w, uint64_t mats, float (*J)[4][3], bool *arm);
+static void arm_contact(const Weight *w, const float (*J)[4][3], const bool *arm, const float *B, const float *p,
+                        float *push) {
+    if (w->am && w->am->live) {
+        arm_mesh_query(w->am, p, push, NULL);
+        return;
+    }
+    for (int a = 0; a < 2; a++)
+        for (int seg = 0; seg < 3 && arm[a]; seg++) arm_push(p, J[a][seg], J[a][seg + 1], B, w->arm_r[seg], push);
+}
+
+// The extra bones' own physics (bust_softness): each is a mass on a spring to its target, the middle of its two points
+// as the game's physics, the weight, the contact and the arms left them, damped against the target's own speed (so
+// moving with her doesn't drag it), and tied to its neighbours (the extra bones sharing a point), so a jolt spreads
+// across the breast as a ripple. Springs at 6 Hz / sqrt(softness) (3 to 12), damping ratio 0.25: it lags a little
+// when she moves sharply, wobbles and settles in about half a second. It strays from its target by at most 0.25 x
+// softness of the distance between its points (it stays on the surface). Steps of 1/240 s at most, by the real time
+// since the last update; a gap over 0.1 s (a cut, a load) or a target moved over 15 cm (put somewhere new) starts it
+// again at its target.
+static void extras_simulate(Weight *w, uint64_t mats) {
+    uint64_t now = plat_now_ns();
+    float dt = w->ext_time ? (float)(now - w->ext_time) * 1e-9f : 0;
+    w->ext_time = now;
+    bool reset = !w->ext_live || dt <= 0 || dt > 0.1f;
+    float s = w->soft, f = fminf(12, fmaxf(3, 6 / sqrtf(fmaxf(s, 0.05f)))), om = 6.2831853f * f;
+    float kk = om * om, cc = 2 * 0.25f * om, kn = 0.5f * kk;
+    int steps = reset ? 0 : (int)ceilf(dt * 240);
+    if (steps > 24) steps = 24;
+    float h = steps ? dt / (float)steps : 0;
+    for (int side = 0; side < 2; side++) {
+        int n = w->next[side];
+        float tgt[EXT_MAX][3], vt[EXT_MAX][3];
+        for (int k = 0; k < n; k++) {
+            const int *e = w->ext[side][k];
+            const float *A = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[1]] * 0x40) + 12;
+            const float *C = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[2]] * 0x40) + 12;
+            for (int ax = 0; ax < 3; ax++) tgt[k][ax] = (A[ax] + C[ax]) * .5f;
+        }
+        for (int k = 0; k < n && !reset; k++) {  // (moved more than 15 cm since the last update: put somewhere new)
+            float d2 = 0;
+            for (int ax = 0; ax < 3; ax++) d2 += (tgt[k][ax] - w->ext_tgt[side][k][ax]) * (tgt[k][ax] - w->ext_tgt[side][k][ax]);
+            if (d2 > 0.15f * 0.15f) reset = true, steps = 0;
+        }
+        for (int k = 0; k < n; k++) {
+            for (int ax = 0; ax < 3; ax++) vt[k][ax] = reset ? 0 : (tgt[k][ax] - w->ext_tgt[side][k][ax]) / dt;
+            if (reset) memcpy(w->ext_x[side][k], tgt[k], 12), memcpy(w->ext_v[side][k], vt[k], 12);
+        }
+        for (int st = 0; st < steps; st++) {
+            float acc[EXT_MAX][3];
+            for (int k = 0; k < n; k++) {
+                float o[3], on[3] = {0, 0, 0};
+                for (int ax = 0; ax < 3; ax++) o[ax] = w->ext_x[side][k][ax] - tgt[k][ax];
+                for (int q = 0; q < w->ext_nnb[side][k]; q++) {  // (its neighbours' strays, on average)
+                    int j = w->ext_nb[side][k][q];
+                    for (int ax = 0; ax < 3; ax++)
+                        on[ax] += (w->ext_x[side][j][ax] - tgt[j][ax]) / (float)w->ext_nnb[side][k];
+                }
+                for (int ax = 0; ax < 3; ax++)
+                    acc[k][ax] = -kk * o[ax] - cc * (w->ext_v[side][k][ax] - vt[k][ax]) +
+                                 (w->ext_nnb[side][k] ? kn * (on[ax] - o[ax]) : 0);
+            }
+            for (int k = 0; k < n; k++)
+                for (int ax = 0; ax < 3; ax++) {
+                    w->ext_v[side][k][ax] += acc[k][ax] * h;
+                    w->ext_x[side][k][ax] += w->ext_v[side][k][ax] * h;
+                }
+        }
+        for (int k = 0; k < n; k++) {  // (on the surface: no further from its target than that)
+            const int *e = w->ext[side][k];
+            const float *A = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[1]] * 0x40) + 12;
+            const float *C = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[2]] * 0x40) + 12;
+            float d2 = 0, o2 = 0, o[3];
+            for (int ax = 0; ax < 3; ax++)
+                d2 += (A[ax] - C[ax]) * (A[ax] - C[ax]), o[ax] = w->ext_x[side][k][ax] - tgt[k][ax], o2 += o[ax] * o[ax];
+            float lim = 0.25f * fminf(s, 2) * sqrtf(d2), ol = sqrtf(o2);
+            if (ol > lim && ol > 1e-6f)
+                for (int ax = 0; ax < 3; ax++) {
+                    w->ext_x[side][k][ax] = tgt[k][ax] + o[ax] * lim / ol;
+                    w->ext_v[side][k][ax] = vt[k][ax];
+                }
+            memcpy(w->ext_tgt[side][k], tgt[k], 12);
+        }
+    }
+    w->ext_live = true;
+}
+
+static int bust_extras(Weight *w, uint64_t mats, float (*was)[3], int *nodes) {
+    float J[2][4][3];
+    bool arm[2];
+    arm_joints(w, mats, J, arm);
+    bool sim = w->soft > 0.004f;
+    if (sim) extras_simulate(w, mats);
+    else w->ext_live = false;
+    int n = 0;
+    for (int side = 0; side < 2; side++) {
+        const float *B = (const float *)(uintptr_t)(mats + (uint64_t)w->base[side] * 0x40) + 12;
+        for (int k = 0; k < w->next[side]; k++) {
+            const int *e = w->ext[side][k];
+            const float *A = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[1]] * 0x40);
+            const float *C = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[2]] * 0x40);
+            float *X = (float *)(uintptr_t)(mats + (uint64_t)e[0] * 0x40);
+            for (int r = 0; r < 3; r++) {  // (its axes: halfway between its points', made unit)
+                float v[3], l = 0;
+                for (int ax = 0; ax < 3; ax++) v[ax] = A[r * 4 + ax] + C[r * 4 + ax], l += v[ax] * v[ax];
+                l = sqrtf(l);
+                for (int ax = 0; ax < 3; ax++) X[r * 4 + ax] = l > 1e-6f ? v[ax] / l : (r == ax);
+                X[r * 4 + 3] = 0;
+            }
+            float push[3] = {0, 0, 0}, *t = X + 12;
+            for (int ax = 0; ax < 3; ax++) t[ax] = (A[12 + ax] + C[12 + ax]) * .5f;
+            X[15] = 1;
+            if (sim) {  // (its own physics: from where it was, the arms' push straight on it)
+                memcpy(t, w->ext_x[side][k], 12);
+                arm_contact(w, (const float (*)[4][3])J, arm, B, t, push);
+                float q[3], ql = 0, rest = w->ext_rest[side][k], pl = 0;
+                for (int ax = 0; ax < 3; ax++) q[ax] = t[ax] + push[ax] - B[ax], ql += q[ax] * q[ax];
+                ql = sqrtf(ql);
+                if (ql < 0.2f * rest && ql > 1e-5f)
+                    for (int ax = 0; ax < 3; ax++) push[ax] += q[ax] / ql * (0.2f * rest - ql);
+                for (int ax = 0; ax < 3; ax++) pl += push[ax] * push[ax];
+                if (pl > 0) {  // (pressed: moved out, its speed into the arm taken away)
+                    pl = sqrtf(pl);
+                    float *V = w->ext_v[side][k], vn = 0;
+                    for (int ax = 0; ax < 3; ax++) vn += V[ax] * push[ax] / pl;
+                    for (int ax = 0; ax < 3; ax++) {
+                        t[ax] += push[ax], w->ext_x[side][k][ax] = t[ax];
+                        if (vn < 0) V[ax] -= vn * push[ax] / pl;
+                    }
+                }
+                goto placed;
+            }
+            arm_contact(w, (const float (*)[4][3])J, arm, B, t, push);
+            float q[3], ql = 0, rest = w->ext_rest[side][k];
+            for (int ax = 0; ax < 3; ax++) q[ax] = t[ax] + push[ax] - B[ax], ql += q[ax] * q[ax];
+            ql = sqrtf(ql);
+            if (ql < 0.2f * rest && ql > 1e-5f)
+                for (int ax = 0; ax < 3; ax++) push[ax] += q[ax] / ql * (0.2f * rest - ql);
+            float *H = w->ext_held[side][k], pl = sqrtf(push[0] * push[0] + push[1] * push[1] + push[2] * push[2]);
+            float hl = sqrtf(H[0] * H[0] + H[1] * H[1] + H[2] * H[2]), ease = pl > hl ? 0.65f : 0.35f;
+            for (int ax = 0; ax < 3; ax++) H[ax] += ease * (push[ax] - H[ax]), t[ax] += H[ax];
+        placed:
+            if (was && nodes && n < 2 * EXT_MAX) {  // (where the game's points had it: for the stage)
+                for (int ax = 0; ax < 3; ax++) was[n][ax] = 0;
+                nodes[n++] = e[0];
+            }
+        }
+    }
+    return n;
+}
+
+static void arm_joints(Weight *w, uint64_t mats, float (*J)[4][3], bool *arm) {
     for (int a = 0; a < 2; a++) {
+        arm[a] = false;
         if (w->arm[a][0] < 0 || w->arm[a][1] < 0 || w->arm[a][2] < 0) continue;
-        float J[4][3];
         for (int j = 0; j < 3; j++)
-            memcpy(J[j], (const float *)(uintptr_t)(mats + (uint64_t)w->arm[a][j] * 0x40) + 12, 12);
+            memcpy(J[a][j], (const float *)(uintptr_t)(mats + (uint64_t)w->arm[a][j] * 0x40) + 12, 12);
         float h[3], hl = 0;
-        for (int ax = 0; ax < 3; ax++) h[ax] = J[2][ax] - J[1][ax], hl += h[ax] * h[ax];
+        for (int ax = 0; ax < 3; ax++) h[ax] = J[a][2][ax] - J[a][1][ax], hl += h[ax] * h[ax];
         hl = sqrtf(hl);
         if (hl < 1e-4f) continue;
-        for (int ax = 0; ax < 3; ax++) J[3][ax] = J[2][ax] + h[ax] / hl * 0.08f;
-        for (int side = 0; side < 2; side++) {
-            const float *B = (const float *)(uintptr_t)(mats + (uint64_t)w->base[side] * 0x40) + 12;
-            for (int i = 0; i < w->npts[side]; i++) {
-                float *t = (float *)(uintptr_t)(mats + (uint64_t)w->pts[side][i] * 0x40) + 12;
-                for (int seg = 0; seg < 3; seg++) {
-                    const float *P = J[seg], *Q = J[seg + 1];
-                    float u[3], v[3], uu = 0, f = 0;
-                    for (int ax = 0; ax < 3; ax++) u[ax] = Q[ax] - P[ax], uu += u[ax] * u[ax];
-                    for (int ax = 0; ax < 3; ax++) f += (t[ax] - P[ax]) * u[ax];
-                    f = uu > 1e-8f ? fminf(1, fmaxf(0, f / uu)) : 0;
-                    float c[3], d = 0, sb = 0, lim = w->arm_r[seg] + w->margin;
-                    for (int ax = 0; ax < 3; ax++) c[ax] = P[ax] + f * u[ax], v[ax] = t[ax] - c[ax], d += v[ax] * v[ax];
-                    d = sqrtf(d);
-                    if (d >= lim || d < 1e-5f) continue;
-                    for (int ax = 0; ax < 3; ax++) sb += v[ax] * (B[ax] - c[ax]);
-                    float to = sb >= 0 ? lim : -lim;  // (the far side: back through to the base's)
-                    for (int ax = 0; ax < 3; ax++) t[ax] = c[ax] + v[ax] / d * to;
-                    pushed++;
-                }
+        for (int ax = 0; ax < 3; ax++) J[a][3][ax] = J[a][2][ax] + h[ax] / hl * 0.08f;
+        arm[a] = true;
+    }
+}
+
+static int bust_arms(Weight *w, uint64_t mats) {
+    float J[2][4][3];
+    bool arm[2] = {false, false};
+    for (int a = 0; a < 2; a++) {
+        if (w->arm[a][0] < 0 || w->arm[a][1] < 0 || w->arm[a][2] < 0) continue;
+        for (int j = 0; j < 3; j++)
+            memcpy(J[a][j], (const float *)(uintptr_t)(mats + (uint64_t)w->arm[a][j] * 0x40) + 12, 12);
+        float h[3], hl = 0;
+        for (int ax = 0; ax < 3; ax++) h[ax] = J[a][2][ax] - J[a][1][ax], hl += h[ax] * h[ax];
+        hl = sqrtf(hl);
+        if (hl < 1e-4f) continue;
+        for (int ax = 0; ax < 3; ax++) J[a][3][ax] = J[a][2][ax] + h[ax] / hl * 0.08f;
+        arm[a] = true;
+    }
+    int pushed = 0;
+    for (int side = 0; side < 2; side++) {
+        int n = w->npts[side];
+        if (!n) continue;
+        const float *B = (const float *)(uintptr_t)(mats + (uint64_t)w->base[side] * 0x40) + 12;
+        float *t[24], d[24][3], dl[24], deepest = 0;
+        for (int i = 0; i < n; i++) t[i] = (float *)(uintptr_t)(mats + (uint64_t)w->pts[side][i] * 0x40) + 12;
+        memset(d, 0, sizeof d), memset(dl, 0, sizeof dl);
+        // (the points, then three places along each neighbouring pair: a quarter, half and three quarters of the way)
+        float R[3] = {0, 0, 0}, rw = 0;
+        for (int k = 0; k < n + 3 * w->nedge[side]; k++) {
+            int e = (k - n) / 3, i = k < n ? k : w->edge[side][e][0], j = k < n ? k : w->edge[side][e][1];
+            float f = k < n ? 0 : 0.25f * (float)((k - n) % 3 + 1), p[3], push[3] = {0, 0, 0};
+            for (int ax = 0; ax < 3; ax++) p[ax] = t[i][ax] + f * (t[j][ax] - t[i][ax]);
+            arm_contact(w, (const float (*)[4][3])J, arm, B, p, push);
+            float l = sqrtf(push[0] * push[0] + push[1] * push[1] + push[2] * push[2]);
+            if (l <= 0) continue;
+            pushed++;
+            for (int ax = 0; ax < 3; ax++) R[ax] += l * push[ax];  // (the whole breast's push: the deeper, the more)
+            rw += l;
+            for (int q2 = 0; q2 < 2; q2++) {  // (each of its two points, by how near it is: the deepest push it gets)
+                int q = q2 ? j : i;
+                float g = fminf(1, 2 * (q2 ? f : 1 - f)), lq = l * g;
+                if (lq > dl[q]) dl[q] = lq, d[q][0] = push[0] * g, d[q][1] = push[1] * g, d[q][2] = push[2] * g;
             }
+            deepest = fmaxf(deepest, l);
+        }
+        // (firm: half the push moves the whole breast, keeping its shape; the rest makes the hollow, each point taking
+        // its own or the largest share of a neighbour's, 0.85 exp(-d^2 / 2 s^2))
+        for (int ax = 0; ax < 3 && rw > 0; ax++) R[ax] = w->firm * R[ax] / rw;
+        float r[24][3], rl[24];
+        for (int i = 0; i < n; i++) {
+            rl[i] = 0;
+            for (int ax = 0; ax < 3; ax++) r[i][ax] = dl[i] > 0 ? d[i][ax] - R[ax] : 0, rl[i] += r[i][ax] * r[i][ax];
+            rl[i] = sqrtf(rl[i]);
+        }
+        for (int i = 0; i < n; i++) {
+            float D[3] = {r[i][0], r[i][1], r[i][2]}, l = rl[i];
+            float away[3];
+            bool has_away = deepest > 0 && (w->am && w->am->live ? arm_mesh_query(w->am, t[i], NULL, away)
+                                                                 : arm_away(t[i], J, arm, away));
+            for (int j = 0; j < n && deepest > 0; j++) {  // (its own push, or a neighbour's share if that's more)
+                float sh = w->share[side][i][j];
+                if (j == i || rl[j] * sh <= l) continue;
+                l = rl[j] * sh;  // (that much, straight out from the arm where this point is: round the arm)
+                for (int ax = 0; ax < 3; ax++) D[ax] = has_away ? away[ax] * l : r[j][ax] * sh;
+            }
+            for (int ax = 0; ax < 3; ax++) D[ax] += R[ax];
+            // (no nearer the base than a fifth of its distance in the bind pose)
+            float rest = sqrtf(w->local[side][i][0] * w->local[side][i][0] + w->local[side][i][1] * w->local[side][i][1] +
+                               w->local[side][i][2] * w->local[side][i][2]),
+                  q[3], ql = 0;
+            for (int ax = 0; ax < 3; ax++) q[ax] = t[i][ax] + D[ax] - B[ax], ql += q[ax] * q[ax];
+            ql = sqrtf(ql);
+            if (ql < 0.2f * rest && ql > 1e-5f)
+                for (int ax = 0; ax < 3; ax++) D[ax] += q[ax] / ql * (0.2f * rest - ql);
+            l = sqrtf(D[0] * D[0] + D[1] * D[1] + D[2] * D[2]);
+            float *H = w->held[side][i], hl = sqrtf(H[0] * H[0] + H[1] * H[1] + H[2] * H[2]);
+            float ease = l > hl ? 0.65f : 0.35f;
+            for (int ax = 0; ax < 3; ax++) H[ax] += ease * (D[ax] - H[ax]), t[i][ax] += H[ax];
         }
     }
     return pushed;
 }
 
-void rt_body_soft_post(uint64_t part, uint64_t mats) {
+// The stage (floor, tables, loungers, walls): the game's soft body keeps the points out of it itself; what is done here
+// after it (the weight's pull, the breasts' and the arms' pushes) mustn't put them back in. So each point that moved
+// here more than 2 mm is tested along the segment from where the game left it to where it is now against the stage's
+// collision, every shape of it (the collision layer Stage::CastSegment and Stage::GetGroundHeight use, the current
+// stage's +0x30 vector at the index in 0x7000c21a90; FUN_7000379250 with filter 0; the camera's filter, 0x7000d6b900,
+// leaves the floor out); on a hit it stops 1 cm (times the bust size) short of the surface, along its normal. The calls
+// run on the guest stack below the caller's.
+#define STAGE_GET_CURRENT 0x7000380320ull
+#define STAGE_LAYER_INDEX 0x7000c21a90ull
+#define STAGE_CAST 0x7000379250ull  // (layer, start, end, hit, normal, filter): the nearest hit's shape, or 0
+
+static uint64_t stage_layer(Cpu *c) {  // (c saved by the caller)
+    guest_call(c, STAGE_GET_CURRENT);
+    uint64_t st = c->x[0], idx = *(const uint64_t *)(uintptr_t)STAGE_LAYER_INDEX;
+    if (!st) return 0;
+    uint64_t v0 = *(const uint64_t *)(uintptr_t)(st + 0x30), v1 = *(const uint64_t *)(uintptr_t)(st + 0x38);
+    if (idx >= (v1 - v0) / 8) return 0;
+    return *(const uint64_t *)(uintptr_t)(v0 + idx * 8);
+}
+
+static bool stage_cast(Cpu *c, uint64_t layer, uint64_t sp, const float *from, const float *to, uint64_t filter,
+                       float *hit, float *normal) {
+    float *buf = (float *)(uintptr_t)sp;  // (start, end, hit, normal: 16 bytes each)
+    memcpy(buf, from, 12), buf[3] = 0;
+    memcpy(buf + 4, to, 12), buf[7] = 0;
+    memset(buf + 8, 0, 32);
+    c->x[0] = layer, c->x[1] = sp, c->x[2] = sp + 16, c->x[3] = sp + 32, c->x[4] = sp + 48, c->x[5] = filter;
+    c->sp = sp - 0x100;
+    guest_call(c, STAGE_CAST);
+    if (!c->x[0]) return false;
+    memcpy(hit, buf + 8, 12), memcpy(normal, buf + 12, 12);
+    return true;
+}
+
+static int bust_stage(Cpu *c, Weight *w, uint64_t mats, const int *nodes, float (*was)[3], int count) {
+    static Cpu saved;  // (g_weight_lock held)
+    if (!c) return 0;
+    memcpy(&saved, c, sizeof saved);
+    uint64_t sp = (saved.sp - 0x100) & ~15ull, layer = 0;
+    bool looked = false;
+    int hits = 0;
+    for (int k = 0; k < count; k++) {
+        float *t = (float *)(uintptr_t)(mats + (uint64_t)nodes[k] * 0x40) + 12, d2 = 0;
+        for (int ax = 0; ax < 3; ax++) d2 += (t[ax] - was[k][ax]) * (t[ax] - was[k][ax]);
+        if (d2 < 0.002f * 0.002f) continue;
+        if (!looked) layer = stage_layer(c), looked = true;
+        if (!layer) break;
+        float h[3], n[3];
+        bool hit = stage_cast(c, layer, sp, was[k], t, 0, h, n);
+        memcpy(c, &saved, sizeof saved);
+        if (!hit) continue;
+        float nl = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), gap = 0.01f * w->size;
+        for (int ax = 0; ax < 3; ax++) t[ax] = h[ax] + (nl > 1e-4f ? n[ax] / nl * gap : 0);
+        hits++;
+    }
+    memcpy(c, &saved, sizeof saved);
+    return hits;
+}
+
+void rt_body_soft_post(Cpu *c, uint64_t part, uint64_t mats) {
     pthread_mutex_lock(&g_weight_lock);
     Weight *w = weight_of(part);
+    if (w) w->mats_now = mats;
     if (w && mats) {
+        float was[48 + 2 * EXT_MAX][3];  // (where the game left the points: for the stage)
+        int nodes[48 + 2 * EXT_MAX], count = 0;
+        for (int side = 0; side < 2; side++)
+            for (int i = 0; i < w->npts[side]; i++) {
+                memcpy(was[count], (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][i] * 0x40) + 12, 12);
+                nodes[count++] = w->pts[side][i];
+            }
+        for (int side = 0; side < 2; side++)  // (the extra bones: between where the game left their points)
+            for (int k = 0; k < w->next[side] && count < 48 + 2 * EXT_MAX; k++) {
+                const int *e = w->ext[side][k];
+                const float *A = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[1]] * 0x40) + 12;
+                const float *C = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[2]] * 0x40) + 12;
+                for (int ax = 0; ax < 3; ax++) was[count][ax] = (A[ax] + C[ax]) * .5f;
+                nodes[count++] = e[0];
+            }
         for (int side = 0; side < 2 && w->k; side++) {
             if (!w->npts[side]) continue;
             const float *B = (const float *)(uintptr_t)(mats + (uint64_t)w->base[side] * 0x40);
@@ -878,13 +1608,25 @@ void rt_body_soft_post(uint64_t part, uint64_t mats) {
             }
         }
         if (w->contact > 0 && w->npts[0] && w->npts[1]) bust_contact(w, mats);
+        if (w->contact > 0) arm_mesh_skin(w, mats);
         if (w->contact > 0) w->arm_pushes += bust_arms(w, mats) > 0;
+        if (w->next[0] || w->next[1]) bust_extras(w, mats, NULL, NULL);
+        w->stage_hits += bust_stage(c, w, mats, nodes, was, count) > 0;
+        for (int side = 0; side < 2; side++)  // (each extra bone's offset from its points' middle, for rt_body_palette)
+            for (int k = 0; k < w->next[side]; k++) {
+                const int *e = w->ext[side][k];
+                const float *A = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[1]] * 0x40) + 12;
+                const float *C = (const float *)(uintptr_t)(mats + (uint64_t)w->pts[side][e[2]] * 0x40) + 12;
+                const float *X = (const float *)(uintptr_t)(mats + (uint64_t)e[0] * 0x40) + 12;
+                for (int ax = 0; ax < 3; ax++) w->ext_held[side][k][ax] = X[ax] - (A[ax] + C[ax]) * .5f;
+                if (w->ext_live) memcpy(w->ext_x[side][k], X, 12);
+            }
         static int told;
         if (w->updates && w->updates % 300 == 0 && told < 6) {  // (now and then, to see it working)
             told++;
             LOG("[body] bust contact: they moved toward each other up to %.1f cm; pushed apart in %d of %d updates; arms "
-                "pressed in on them in %d\n",
-                w->most_push * 100, w->pushes, w->updates, w->arm_pushes);
+                "pressed in on them in %d; kept out of the stage in %d\n",
+                w->most_push * 100, w->pushes, w->updates, w->arm_pushes, w->stage_hits);
         }
     }
     pthread_mutex_unlock(&g_weight_lock);
@@ -894,8 +1636,8 @@ void rt_body_files(uint32_t id, uint64_t resources) {
     load();
     const char *code = girl_code(id);
     static uint32_t logged;
-    if (!g_nbody || !resources || !code) return;
-    if (id < 32 && !(logged >> id & 1)) {
+    if (!resources || !code) return;
+    if (id < 32 && !(logged >> id & 1) && g_nbody) {
         logged |= 1u << id, LOG("[body] %s: character id %u\n", code, id);
         const char *probe = getenv("LARECOMP_BODY_PROBE");
         for (int i = 0; probe && atoi(probe) && i < 0xd8 / 8; i++) {  // (debugging: what each of her files is)
@@ -958,4 +1700,141 @@ void rt_body_probe(void) {
         }
         LOG("%s\n", line);
     }
+}
+
+// ---- the extra breast bones reach the drawing. Each frame the renderer copies a character's bone matrices into a
+// "matrix set" (an array per drawn model, in the renderer's own space: here a translation) and builds each mesh
+// object's skinning palette from it (FUN_70002a4bf0: the set is its third argument's third word). It copies only the
+// bones the game's own skeleton had, so the extra bones' slots are left zero and their vertices were drawn pulled to
+// the origin. Before a palette is built, this fills them from the set's own slots of their two points: halfway between
+// them, turned halfway, plus the push the arms gave the bone (bust_extras, ext_held), turned into the set's space by
+// the conversion taken at the breast's base (T = inverse(mats[base]) * set[base]: its rotation only). Built from the
+// set, the extra bones are always where the points are drawn: at 60 fps the renderer copies the bones at another
+// moment than the soft body's update leaves them (a point's slot 5 cm off), and extra bones taken from the live
+// matrices then flickered between two places. Which points: from the model itself (rig_model), so every drawing of a
+// rigged costume is filled, whoever wears it and wherever (the character select screen builds its girls another way);
+// a girl with a record of her own (any girl wearing a rigged costume has one) adds her extra bones' offsets.
+static bool inverse_affine(const float *m, float *o) {  // (row vectors; the last column 0 0 0 1)
+    float a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9], i = m[10];
+    float det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if (fabsf(det) < 1e-12f) return false;
+    float r = 1 / det;
+    o[0] = (e * i - f * h) * r, o[1] = (c * h - b * i) * r, o[2] = (b * f - c * e) * r, o[3] = 0;
+    o[4] = (f * g - d * i) * r, o[5] = (a * i - c * g) * r, o[6] = (c * d - a * f) * r, o[7] = 0;
+    o[8] = (d * h - e * g) * r, o[9] = (b * g - a * h) * r, o[10] = (a * e - b * d) * r, o[11] = 0;
+    for (int k = 0; k < 3; k++) o[12 + k] = -(m[12] * o[k] + m[13] * o[4 + k] + m[14] * o[8 + k]);
+    o[15] = 1;
+    return true;
+}
+
+// A rigged costume model's extra bones and the two points each sits between (from their names, OPT_bstx_<side><a>_<b>
+// and OPT_ywrk_<side><a>, by number), found from its BnOfsMtx chunk: the model's root is the TMC header before it
+// whose chunk table holds the chunk's offset. Kept for the last 16 models; checked again on each use.
+typedef struct {
+    const uint8_t *bo, *m;
+    int n, ext[128], a[128], b[128];
+} RigModel;
+static RigModel g_rig[16];
+static int g_rig_next;
+
+static const RigModel *rig_model(const uint8_t *bo) {
+    if (!bo || !guest_ok((uint64_t)(uintptr_t)bo, 16) || strncmp((const char *)bo, "BnOfsMtx", 8)) return NULL;
+    for (int i = 0; i < 16; i++) {
+        RigModel *r = &g_rig[i];
+        if (r->bo == bo && !strncmp((const char *)r->m, "TMC", 4) &&
+            (!r->n || !strncmp((const char *)entry(chunk(r->m, "NodeLay"), (uint32_t)r->ext[0]) + 0x50, "OPT_bstx_", 9)))
+            return r->n ? r : NULL;
+    }
+    const uint8_t *m = NULL;
+    for (uint64_t off = 16; off < 0x200000 && !m; off += 16) {
+        const uint8_t *r = bo - off;
+        if (!guest_ok((uint64_t)(uintptr_t)r, 0x40)) break;
+        if (memcmp(r, "TMC\0", 4)) continue;
+        uint32_t n = rd32(r + 0x14), t = rd32(r + 0x20);
+        for (uint32_t i = 0; t && n <= 64 && i < n && !m; i++)
+            if (rd32(r + t + 4 * i) == off) m = r;
+    }
+    RigModel *r = &g_rig[g_rig_next++ % 16];
+    memset(r, 0, sizeof *r);
+    r->bo = bo, r->m = m;
+    const uint8_t *nl = m ? chunk(m, "NodeLay") : NULL;
+    uint32_t nodes = nl ? rd32(nl + 0x14) : 0;
+    for (uint32_t i = 0; i < nodes && i < 4096 && r->n < 128; i++) {
+        const char *nm = (const char *)entry(nl, i) + 0x50;
+        int sd = !strncmp(nm, "OPT_bstx_Right", 14) ? 1 : !strncmp(nm, "OPT_bstx_Left", 13) ? 0 : -1, na, nb;
+        if (sd < 0 || sscanf(nm + (sd ? 14 : 13), "%d_%d", &na, &nb) != 2) continue;
+        const char *pre = sd ? "OPT_ywrk_Right" : "OPT_ywrk_Left";
+        size_t pl = strlen(pre);
+        int ia = -1, ib = -1;
+        for (uint32_t j = 0; j < nodes; j++) {
+            const char *pn = (const char *)entry(nl, j) + 0x50;
+            if (strncmp(pn, pre, pl) || !isdigit((unsigned char)pn[pl])) continue;
+            int num = atoi(pn + pl);
+            if (num == na) ia = (int)j;
+            if (num == nb) ib = (int)j;
+        }
+        if (ia >= 0 && ib >= 0) r->ext[r->n] = (int)i, r->a[r->n] = ia, r->b[r->n] = ib, r->n++;
+    }
+    return r->n ? r : NULL;
+}
+
+// args: the palette builder's second argument ({its NodeObj block, its matrices' record (+0x48: the model's BnOfsMtx),
+// the matrix set}).
+void rt_body_palette(uint64_t args) {
+    if (!args) return;
+    uint64_t mrec = *(const uint64_t *)(uintptr_t)(args + 8), set = *(const uint64_t *)(uintptr_t)(args + 0x10);
+    if (!set || !mrec) return;
+    uint64_t arr = *(const uint64_t *)(uintptr_t)(set + 8);
+    uint32_t count = *(const uint32_t *)(uintptr_t)(set + 0x10), base = *(const uint32_t *)(uintptr_t)(set + 0x14);
+    if (!arr || !count) return;
+    pthread_mutex_lock(&g_weight_lock);
+    const RigModel *rm = rig_model((const uint8_t *)(uintptr_t)*(const uint64_t *)(uintptr_t)(mrec + 0x48));
+    if (!rm) {
+        pthread_mutex_unlock(&g_weight_lock);
+        return;
+    }
+    Weight *best = NULL;  // (her record, if she has one: the extra bones' offsets from their points' middle)
+    float best_err = 1e9f, bestT[16];
+    for (int k = 0; k < 32; k++) {
+        Weight *w = &g_weight[k];
+        if (!w->res || !w->mats_now || !(w->next[0] || w->next[1]) || *(const uint64_t *)(uintptr_t)w->res != (uint64_t)(uintptr_t)rm->m)
+            continue;
+        int bn = w->base[0], pn = w->pts[0][0];
+        if ((uint32_t)bn < base || (uint32_t)pn < base) continue;
+        const float *M = (const float *)(uintptr_t)(w->mats_now + (uint64_t)bn * 0x40);
+        const float *S = (const float *)(uintptr_t)(arr + (uint64_t)(bn - (int)base) * 0x40);
+        float Mi[16], T[16], P[16];
+        if (S[15] == 0 || !inverse_affine(M, Mi)) continue;  // (not filled)
+        mat_mul(Mi, S, T);
+        mat_mul((const float *)(uintptr_t)(w->mats_now + (uint64_t)pn * 0x40), T, P);
+        const float *Q = (const float *)(uintptr_t)(arr + (uint64_t)(pn - (int)base) * 0x40);
+        float err = 0;
+        for (int ax = 0; ax < 3; ax++) err += (P[12 + ax] - Q[12 + ax]) * (P[12 + ax] - Q[12 + ax]);
+        if (err < best_err) best_err = err, best = w, memcpy(bestT, T, sizeof T);
+    }
+    for (int e = 0; e < rm->n; e++) {
+        int xn = rm->ext[e], pa = rm->a[e], pb = rm->b[e];
+        if ((uint32_t)xn < base || (uint32_t)xn >= base + count || (uint32_t)pa < base || (uint32_t)pb < base ||
+            (uint32_t)pa >= base + count || (uint32_t)pb >= base + count)
+            continue;
+        const float *A = (const float *)(uintptr_t)(arr + (uint64_t)(pa - (int)base) * 0x40);
+        const float *C = (const float *)(uintptr_t)(arr + (uint64_t)(pb - (int)base) * 0x40);
+        float *X = (float *)(uintptr_t)(arr + (uint64_t)(xn - (int)base) * 0x40);
+        for (int r = 0; r < 3; r++) {  // (its axes: halfway between its points', made unit)
+            float v[3], l = 0;
+            for (int ax = 0; ax < 3; ax++) v[ax] = A[r * 4 + ax] + C[r * 4 + ax], l += v[ax] * v[ax];
+            l = sqrtf(l);
+            for (int ax = 0; ax < 3; ax++) X[r * 4 + ax] = l > 1e-6f ? v[ax] / l : (r == ax);
+            X[r * 4 + 3] = 0;
+        }
+        float H[3] = {0, 0, 0};
+        for (int side = 0; best && side < 2; side++)
+            for (int k = 0; k < best->next[side]; k++)
+                if (best->ext[side][k][0] == xn) memcpy(H, best->ext_held[side][k], 12);
+        for (int ax = 0; ax < 3; ax++)  // (the midpoint, and the push turned into the set's space)
+            X[12 + ax] = (A[12 + ax] + C[12 + ax]) * .5f +
+                         (best ? H[0] * bestT[ax] + H[1] * bestT[4 + ax] + H[2] * bestT[8 + ax] : 0);
+        X[15] = 1;
+    }
+    pthread_mutex_unlock(&g_weight_lock);
 }

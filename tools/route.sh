@@ -6,6 +6,8 @@
 #   relax       fresh save: as volleyball but Relax (the shower scene), evening, night           ~330 s
 #   momiji      fresh save: as relax, with Momiji picked on the character select                ~330 s
 #   marie       fresh save: as relax, with Marie Rose picked (RIGHT five times)                ~330 s
+#   pick        as marie, RIGHT PICK_RIGHTS times (Kasumi 0, Momiji 1, Leifang 2, Hitomi 3, Helena 4,
+#               Marie Rose 5, Honoka 6, Nyotengu 7, Misaki 8, Kokoro 9, Ayane 10)
 #   select      fresh save: the opening, then the character select screen left idle            ~190 s
 #   select-walk fresh save: the character select, RIGHT every 60 frames (who is where)          ~200 s
 # Fresh-save routes move save/ aside first and put it back afterwards (the game autosaves).
@@ -34,10 +36,10 @@ momiji)  # (as relax, but Momiji: RIGHT once on the character select, ready from
     fresh=1
     in="400:A:10,1100:A:10,1600:A:10,1800:A:10$(seq_presses A 2300 120 3740),4000:RIGHT:8$(seq_presses A 4100 120 9500)"
     : "${secs:=330}" ;;
-marie)  # (as momiji, RIGHT five times: Kasumi, Momiji, Leifang, Hitomi, Helena, Marie Rose, Honoka ...)
+marie|pick)  # (as momiji, RIGHT five times (or PICK_RIGHTS), 60 frames apart: faster ones get lost)
     fresh=1
-    in="400:A:10,1100:A:10,1600:A:10,1800:A:10$(seq_presses A 2300 120 3620)$(seq_presses RIGHT 3800 30 3920)"
-    in="$in$(seq_presses A 4040 120 9500)"
+    in="400:A:10,1100:A:10,1600:A:10,1800:A:10$(seq_presses A 2300 120 3740)$(seq_presses RIGHT 4000 60 $((4000 + 60 * (${PICK_RIGHTS:-5} - 1))))"
+    in="$in$(seq_presses A $((4120 + 60 * ${PICK_RIGHTS:-5})) 120 9500)"
     : "${secs:=330}" ;;
 select)  # (the character select screen left idle from ~frame 3800: its rotating backgrounds, for 60 fps checks)
     fresh=1
@@ -48,7 +50,7 @@ select-walk)  # (the character select, then RIGHT every 60 frames from 3900: scr
     in="400:A:10,1100:A:10,1600:A:10,1800:A:10$(seq_presses A 2300 120 3740)$(seq_presses RIGHT 3900 60 4500)"
     : "${secs:=200}" ;;
 *)
-    sed -n '2,10p' "$0"; exit 1 ;;
+    sed -n '2,12p' "$0"; exit 1 ;;
 esac
 if [ "$fresh" = 1 ]; then
     rm -rf save.route-backup

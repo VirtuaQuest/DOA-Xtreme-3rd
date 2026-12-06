@@ -422,6 +422,161 @@ experimental. What differed, and why:
   skin. 608 costumes' presets scaled at start in 60-210 ms. Movement and arm contact need watching in motion.
 - `LARECOMP_BODY_INI=<file>`: a body.ini to read in place of the launcher's (test runs).
 
+## The breasts meet the arms as drawn; every rigged costume filled, whoever wears it
+
+- **The arms as drawn** (`arm_mesh_build`, `arm_mesh_skin`, `arm_mesh_query`): in place of three capsules a side, the
+  arms are the vertices of her costume's body object (`WGT_body...`, the one with the most vertices) whose bone weights
+  are 80 % or more on an arm (the upper arm's bone and everything under it: forearm, hand, fingers, twist and joint
+  helpers), none within 3 cm of a breast point in the bind pose (the armpit's skin). Kasumi's: 2292 vertices on 51
+  bones. They are read from the TMCL the game loaded (the LHeader chunk's +0x38, section 1, VtxLay's offset; the
+  object's declarations in MdlGeo), with their four strongest bones, and skinned on the CPU each frame as the GPU skins
+  them (each bone's inverse bind, so arm_size is in it, times its matrix now). A breast point is tested against its
+  three nearest arm vertices within 6 cm (of those near the breasts this frame): behind their blended surface, it is
+  pushed out along their normal. The capsules remain for a costume whose mesh can't be read.
+  - Checked: the skinned vertices' distances from the arms' bone lines in game (mean 8.0 to 8.5 cm, 1.1 to 15.9: the
+    hand and fingers reach past the wrist) match the same selection measured offline in the bind pose (8.7, 1.6 to
+    16.2): the vertex data and skinning are read right.
+- **A rigged costume on a girl with no settings drew stretched** (seen on Leifang, and it would on the character select
+  screen): the extra bones' slots were filled only for girls with a record, made only when her settings differed.
+  Now `rt_body_palette` finds the model from the palette builder's own arguments (its matrices' record +0x48 is the
+  model's BnOfsMtx; the model's root is the TMC header before it whose chunk table holds that offset) and the points
+  each extra bone sits between from their names, and fills every drawing of a rigged costume; a girl wearing one gets
+  a record whatever her settings (for the physics). Checked: Hitomi on the character select screen with no settings at
+  all draws as she should. `tools/patches.py` PALETTE_BUILD now passes the arguments' address.
+
+## The extra breast bones get physics of their own; 53 a breast (71 with the game's 18)
+
+- **Physics** (`extras_simulate`, the Mods tab's new **Bust softness**, `bust_softness` 0 to 2, 100 % by default; 0:
+  as before, they only follow the points): each extra bone is a mass on a spring to its target (the middle of its two
+  points, after the weight, the contact and the arms), damped against the target's own speed so moving with her
+  doesn't drag it, and tied to its neighbours (the extra bones sharing a point), so a jolt spreads across the breast.
+  6 Hz / sqrt(softness) (3 to 12 Hz), damping ratio 0.25, steps of 1/240 s at most by the real time since the last
+  update. It strays at most 0.25 x softness of its two points' distance (on the surface). An arm's push moves it out
+  and takes away its speed into the arm, so a dent springs back when the arm leaves. A gap over 0.1 s or a target
+  moved over 15 cm in one update (a cut, a teleport) starts it again at its target: a first version without that saw
+  strays of 4 cm. Measured at 60 fps (Kasumi, bust 1.8): an update every 16.7 ms, strays 2 to 6 mm on average.
+- After the stage collision, each extra bone's offset from its points' middle is what `rt_body_palette` adds to the
+  middle of the points' own slots: the stage's correction reaches the drawing too.
+- **53 a breast** (`tmc.bust_rig(per_breast=53)`, `doaxmod.py bust-rig --per-breast N`): the candidates are each
+  point's 6 nearest pairs, the shortest first, skipping one whose middle is within 0.3 of the points' spacing of one
+  taken; as many as the body's skin (the object with the most vertices) has room for under 255 bones: its 149 + 106
+  = 255. An object with no room for them all (a swimsuit near the limit) keeps its points only. Checked offline on
+  Kasumi's, Marie Rose's and a near-limit swimsuit: every vertex skins to within 0.3 mm of its bind position.
+
+## More breast bones (`doaxmod.py bust-rig`): 50 a breast instead of 18
+
+- **Asked for:** more than the 18 soft-body points a breast has, so it can take the shape of what presses into it.
+- **The model** (`tmc.bust_rig`, `doaxmod.py bust-rig <mod> <costume model | KAS MAR HON>`): a bone at the middle of
+  each pair of neighbouring soft-body points (each point's 3 nearest: 32 a breast), named `OPT_bstx_<Left|Right><a>_<b>`
+  after its two points, under the breast's base, with the first point's rotation; the objects skinned to the points
+  get them in their palettes, and each vertex's weight on a point is split between the point and the extra bones
+  next to it by distance (exp(-d^2 / 2 s^2), s 0.6 times the points' spacing), so with nothing pressing it moves as
+  before (checked offline: every re-weighted vertex skins to where it was in the bind pose). KAS covers the eight
+  girls who wear Kasumi's body; MAR and HON have their own.
+- **`tmc.add_bones`** appends bones (after every node, so no node number changes): HieLay (the parent's child list
+  grows), NodeLay, GlblMtx and BnOfsMtx, the objects' palettes, and two more places the game keeps a count:
+  - MdlInfo's entry for each object, +0x3c: its palette size;
+  - cpf's `nodecp` table: a slot per node (0 or a self-contained `customp` record).
+  With no bones it writes a model back byte for byte.
+- **The runtime:** the extra bones are scaled with the points by the bust size (`soft_part`), and every frame
+  (`bust_extras`) each is put between its two points as they now are (after the weight, the contact and the arms),
+  turned halfway between them, and pressed by the arms on its own.
+- **Why the first rigged model drew the new bones' vertices stretched far off**, found step by step:
+  - the game posed the new bones itself, sanely, in the character's bone matrices (+0x20, sized for all 226);
+  - pointing the new palette slots at existing bones drew her right: the new node numbers were the problem;
+  - the skinning palette the GPU gets (the body's draw: a 12288-byte uniform buffer, 256 3x4 matrices) had slots 0
+    to 148 and zeros after: found by logging the draw whose vertex buffer is the body's (522400 bytes, KAS_fr_00);
+  - it is copied from a per-object buffer (`FUN_70002a3720`, count from the NodeObj block +4: right, 213), filled by
+    `FUN_70002a4bf0`: for each palette slot, the bone's inverse bind (BnOfsMtx) times its matrix in a "matrix set"
+    (the third word of its second argument: {flags, array, count, first node}; the body's at 0x7000d42288, an array
+    allocated each frame for its 226 nodes by `FUN_70002a4180`);
+  - that set held matrices for nodes 0 to 161 only, zeros from 162: the renderer fills it only for the bones of the
+    game's own skeleton (its writer wasn't pinned down: no memcpy, memmove or guest store into it was caught).
+- **The fix** (`tools/patches.py` PALETTE_BUILD, `rt_body_palette`): at the start of `FUN_70002a4bf0`, the extra bones'
+  slots in its matrix set are filled from the character's bone matrices: the conversion taken from the breast's base
+  (T = inverse(mats[base]) * set[base]; it's a translation, the scale 1), checked on a point the game filled (its slot
+  -0.647 0.709 -16.717, predicted -0.648 0.708 -16.717). Kasumi's rigged `KAS_fr_00` then draws as she should, the
+  new bones working.
+- **Flicker at 60 fps, fixed:** the extra bones were first filled from the character's live bone matrices, but at 60
+  fps the renderer copies the bones at another moment than the soft body's update leaves them (a point's slot 5 cm from
+  where the live matrices put it; at 30 fps they matched), so the 18 points and the 32 extra bones were drawn from two
+  different moments and the breasts jumped between two shapes. Now each extra bone is built from its two points' own
+  slots in the set (halfway, turned halfway) plus the arms' push on it, so it is always where the points are drawn.
+  Checked at 60 fps on consecutive frames: no jumping. (Test runs default to 30 fps: `LARECOMP_FPS=60` for the
+  user's setting.)
+- **All costumes:** 2034 of the 2044 costume models (KAS, MAR, HON) rigged, 18 GB in `mods/BustRig`. A palette
+  holds 255 bones at most: where a swimsuit object is near that, the rig takes fewer neighbours (2 or 1) if that lets
+  it in, else that object keeps its 18 points and the skin still gets them all. Points are found by the model's node
+  numbers (one of Marie Rose's costumes names a point `OPT_ywrk_Left016`). Left as they are: 9 with a vertex format
+  the tool doesn't read (type 13) and 1 whose MdlInfo doesn't hold the palette size.
+- **Size:** a rigged costume is its TMC (+25 KB) and TMCL (vertices and textures: about 8 MB).
+
+## Body settings: the bust squashes, a firmness slider, the stage keeps the breasts out
+
+- **Squashing** (asked for: down to about 20 % when something presses in): of an arm's push, 30 % times
+  `bust_firmness` moves the whole breast and the rest squashes it, so by default it mostly gives way where pressed. No
+  point comes nearer its breast's base than 20 % of its distance in the bind pose: a breast squashes to about a fifth
+  of its depth, never through her chest. (A version before it moved 65 % of the push as a whole, firmer.)
+- **Bust firmness** (`bust_firmness`, 0 to 3, the Mods tab's new slider, 100 % by default): how much a pressed breast
+  keeps its shape rather than squashing. The launcher's window is 50 px taller for it (860 x 650).
+- **The stage:** the game's soft body keeps the points out of the floor, tables and loungers itself (each point is a
+  sphere in its physics world: `FUN_7000638c30` makes them in `FUN_7000264220`); the weight's pull and the breasts'
+  and arms' pushes come after it and could put them back in. Now each point moved more than 2 mm is tested along the
+  segment from where the game left it to where it ends up against every shape of the stage's collision: the current
+  stage (`Stage::GetCurrent`, 0x7000380320), its collision layer (+0x30 vector, index at 0x7000c21a90) and
+  `FUN_7000379250` (layer, start, end, hit, normal, filter) with filter 0. On a hit it stops 1 cm (times the bust
+  size) short of the surface. `Stage::CastSegment` was tried first: its filter (0x7000d6b900, the camera's) leaves the
+  floor out, so a cast 3 m straight down found nothing; filter 0 and the ground filter (0x7000d6b908) both find it.
+  The patch now hands `rt_body_soft_post` the guest CPU; the calls run on the guest stack below the caller's, and the
+  CPU is restored after each.
+- **More vertices for the breasts:** not possible at runtime: the breast mesh is skinned to the 18 soft-body points
+  the game's physics drives, and its presets are laid out for those 18. More would mean a re-rigged body in every
+  costume and physics presets the game doesn't have.
+
+## Body settings: the bust wraps round the arm
+
+- **Asked for:** the breast wrapping round an arm pressed into it, the skin round the contact bending more, less
+  stiff, while the breast keeps its shape.
+- **Now:** half of the push still moves the whole breast. The points near a pressed one now take up to the whole of
+  its push (exp(-d^2 / 2 s^2); 0.85 of it before), and each moves straight out from the arm where it is (`arm_away`:
+  the nearest capsule's line), not the way the pressed point went. So the surface round the contact curves round the
+  arm's shape, a groove that follows the arm, instead of one dent pushed one way.
+
+## Body settings: Marie Rose and Honoka swapped; the arms' contact sized as drawn
+
+- **Marie Rose's settings didn't show:** the girls' character ids were taken from their packages' order (00DLC0002
+  Marie Rose, 0003 Honoka ...), which made Marie Rose 3 and Honoka 4. In game it's the other way round: Marie Rose
+  picked on the character select is built as character id 4 (her bust at 2.5 then shows), Honoka as 3 (checked the
+  same way). So each one's settings went to the other. Kasumi 2, Hitomi 8 and Momiji 9 were checked before; the others
+  still follow the package order. `tools/route.sh pick` (PICK_RIGHTS=n, RIGHT n times) picks any girl.
+- **The arms' contact sized as drawn:** the breast gave way a little before the arm reached it. Measured on Kasumi's
+  body mesh (KAS_KAS_BI_03_A, bind pose; the median distance of the vertices skinned to each arm part from its bone
+  line): the upper arm 4.9 cm at the shoulder to 3.7 at the elbow, the forearm 3.9 to 2.5 at the wrist, the hand flat,
+  about 1.5 cm thick; and the breast points are on the skin (it reaches -0.3 to +0.3 cm beyond them, along each
+  point's direction from the base). The capsules were 4.2, 3.3 and 2.5 cm round, plus 1.4 cm of "skin beyond the
+  point" times the bust size (2.5 cm at 1.8). Now they taper as measured, times arm_size and the girl's upper arm
+  length over Kasumi's 24 cm, with nothing added for the breast. Seen at bust 1.8: her upper arm and the breast meet
+  along the arm's edge.
+- **Firmer, more places:** see the next section (about 200 places a breast; half of a push moves the whole breast).
+
+## Body settings: the arms' contact with the bust made smooth
+
+- **What the user saw:** the arms' contact looked jagged, and the breast points jumped around: each of the 18 points
+  per breast was pushed on its own, and a point the arm had passed was put back on the base's side in one frame.
+- **Now** (`bust_arms`, `arm_push`):
+  - Besides the points, three places along each pair of neighbouring points are tested (a quarter, half and three
+    quarters of the way; each point's five nearest in the bind pose: about 200 places a breast instead of 18); such a
+    place's push moves both its points, the nearer one fully, the other by twice its share.
+  - A push is straight out from the arm, just enough to leave the capsule, so the breast wraps round the arm and no
+    point flips sides.
+  - Firm: half the push (the pushes' mean, the deeper ones counting more) moves the whole breast, so it keeps its
+    shape. The rest makes a hollow: the points near a pushed one take a share of it, 0.85 exp(-d^2 / 2 s^2) (s twice
+    the mean distance to a nearest neighbour), the largest share, not the sum.
+  - Each point's push is eased: 65 % of the way to the new one each frame while pressing deeper, 35 % while letting go.
+  - The skin beyond a point: 1.4 cm times the bust size (1.8 before).
+- **Tried first:** every push toward the breast's base. With a forearm across her front, what hangs past the arm was
+  pulled back through it and the whole breast flattened; summing the neighbours' shares moved the whole breast too.
+
 ## Body settings: jiggle back, the arms on a bigger bust, breast colliders that move with it
 
 - **Jiggle and other girls' physics had stopped working** since `bust_contact` was added: `runtime/mods.c` reads the

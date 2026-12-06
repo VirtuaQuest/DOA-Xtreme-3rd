@@ -1204,6 +1204,296 @@ def move_bones(model, pos):
             struct.pack_into('<f', d, lrec + k * 0x60, math.dist(wa[12:15], wb[12:15]))
 
 
+def _pad16(b):
+    return b + b'\0' * (-len(b) % 16)
+
+
+def _container(head, entries, sub=b''):
+    """A KT container: head (its own header bytes, up to the offsets table: +0x10 size, +0x14 / +0x18 count and +0x20
+    the table's offset are rewritten), the u32 offsets table, sub (its +0x28 block, right after the table, if any), then
+    the entries, each 16-byte aligned."""
+    head = bytearray(head)
+    n = len(entries)
+    table_at = len(head)
+    after = _pad16(bytes(table_at + 4 * n))  # (the table's room, aligned)
+    sub_at = len(after) if sub else 0
+    body = bytearray(after) + bytes(_pad16(sub) if sub else b'')
+    offs = []
+    for e in entries:
+        offs.append(len(body))
+        body += _pad16(bytes(e))
+    body[:table_at] = head
+    struct.pack_into('<IIII', body, 0x10, len(body), n, n, 0)
+    struct.pack_into('<I', body, 0x20, table_at)
+    struct.pack_into('<I', body, 0x28, sub_at)
+    struct.pack_into(f'<{n}I', body, table_at, *offs)
+    return bytes(body)
+
+
+def _chunk_bytes(d, c):
+    return bytes(d[c:c + struct.unpack_from('<I', d, c + 0x10)[0]])
+
+
+def _entries(d, c):
+    """A container's entries as bytes (each up to the next one, or the container's end)."""
+    offs = kt_offsets(d, c)
+    end = c + struct.unpack_from('<I', d, c + 0x10)[0]
+    return [bytes(d[o:(offs[i + 1] if i + 1 < len(offs) else end)]) for i, o in enumerate(offs)]
+
+
+def add_bones(model, bones, palettes=None):
+    """Appends bones to the model (after every existing node, so no node number changes): bones is a list of
+    (name, parent node, world matrix) with the world matrix as 16 floats (row vectors); their local matrix is worked
+    out from the parent's, their inverse bind matrix from the world one. palettes: {object index: [node, ...]} bones
+    to add to those objects' bone palettes (at their ends; 255 at most). Rewrites HieLay (each entry: the local matrix,
+    +0x40 parent, +0x44 child count, +0x48 depth, the children's numbers from +0x60, padded to 16 bytes; the parent's
+    child list grows), NodeLay (a NodeObj per node: +0x30 -1, +0x34 its number, its name at +0x50; an object's node
+    also a block with its palette; MdlInfo's entry for the object, +0x3c, its palette size too), GlblMtx and BnOfsMtx
+    (a matrix each), and puts every chunk after them where it now goes (the root's offsets and size). Returns the new nodes' numbers. model is re-read afterwards."""
+    d = bytearray(model.tmc)
+    n0 = len(model.node_names)
+    new_ids = list(range(n0, n0 + len(bones)))
+    chunks = {t: model.chunks[t] for t in ('HieLay', 'NodeLay', 'GlblMtx', 'BnOfsMtx')}
+    # ---- HieLay
+    c = chunks['HieLay']
+    hl = _entries(d, c)
+    sub = kt_sub(d, c)
+    first = kt_offsets(d, c)[0]
+    sub_bytes = bytes(d[sub:first]) if sub else b''
+    parsed = []
+    for e in hl:
+        mtx = e[:0x40]
+        parent, nchild, depth = struct.unpack_from('<iii', e, 0x40)
+        rest = e[0x4c:0x60]
+        kids = list(struct.unpack_from(f'<{nchild}i', e, 0x60))
+        parsed.append([mtx, parent, depth, rest, kids])
+    for (name, parent, world), nid in zip(bones, new_ids):
+        pw = model.world[parent]
+        local = _mat_mul_rows(world, mat_inverse(pw))
+        parsed.append([struct.pack('<16f', *local), parent, parsed[parent][2] + 1, bytes(0x14), []])
+        parsed[parent][4].append(nid)
+    hl_new = [mtx + struct.pack('<iii', par, len(kids), depth) + rest + struct.pack(f'<{len(kids)}i', *kids)
+              for mtx, par, depth, rest, kids in parsed]
+    head = d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]]
+    new = {'HieLay': _container(head, hl_new, sub_bytes)}
+    # ---- NodeLay
+    c = chunks['NodeLay']
+    nl = [bytearray(e) for e in _entries(d, c)]
+    by_obj = {o.node: o for o in model.objects}
+    for oi, extra in (palettes or {}).items():
+        obj = model.objects[oi]
+        e = nl[obj.node]
+        name_len = len(bytes(e[0x50:]).split(b'\0')[0])
+        at = 0x50 + (name_len + 1 + 15) // 16 * 16
+        blk = struct.unpack_from('<I', e, at)[0]
+        n = struct.unpack_from('<I', e, blk + 4)[0]
+        pal = list(struct.unpack_from(f'<{n}I', e, blk + 0x60)) + [x for x in extra if x not in obj.palette]
+        if len(pal) > 255:
+            raise ValueError(f'{obj.name}: {len(pal)} bones in its palette (255 at most)')
+        tail = bytes(e[blk + 0x60 + 4 * n:])
+        if any(tail):
+            raise ValueError(f'{obj.name}: data after its palette (not understood)')
+        e2 = bytearray(e[:blk + 0x60]) + struct.pack(f'<{len(pal)}I', *pal)
+        struct.pack_into('<I', e2, blk + 4, len(pal))
+        # (the object's palette size is in MdlInfo too, its entry +0x3c: the game sizes the skinning matrices by it, and
+        # with the old size the new bones' vertices were drawn with whatever lay past them, stretched off to one side)
+        mi = kt_offsets(d, model.chunks['MdlInfo'])
+        if oi >= len(mi) or struct.unpack_from('<I', d, mi[oi] + 0x3c)[0] != n:
+            raise ValueError(f'{obj.name}: its MdlInfo entry does not hold its palette size ({n})')
+        struct.pack_into('<I', d, mi[oi] + 0x3c, len(pal))
+        e2 = bytearray(_pad16(bytes(e2)))
+        struct.pack_into('<I', e2, 0x10, len(e2))
+        nl[obj.node] = e2
+    tmpl = bytes(nl[model.node_names.index(next(nm for nm in model.node_names if nm.startswith('OPT_ywrk_')))])
+    tmpl = bytearray(tmpl[:0x50])
+    for (name, parent, world), nid in zip(bones, new_ids):
+        e = bytearray(tmpl) + _pad16(name.encode('latin1') + b'\0')
+        struct.pack_into('<iI', e, 0x30, -1, nid)
+        struct.pack_into('<I', e, 0x10, len(e))
+        nl.append(e)
+    head = d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]]
+    new['NodeLay'] = _container(head, nl)
+    # ---- GlblMtx, BnOfsMtx
+    for tag, mats in (('GlblMtx', [w for _, _, w in bones]), ('BnOfsMtx', [mat_inverse(w) for _, _, w in bones])):
+        c = chunks[tag]
+        es = _entries(d, c) + [struct.pack('<16f', *m) for m in mats]
+        head = d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]]
+        new[tag] = _container(head, es)
+    # ---- cpf's nodecp: a table with a slot per node (0, or a record of its own: "customp", self-contained), the
+    # used ones counted at +0x18. Without slots for the new nodes the game read what follows the table as theirs and
+    # drew their vertices stretched off; they get empty ones
+    if 'cpf' in model.chunks:
+        c = model.chunks['cpf']
+        chunks['cpf'] = c
+        ents = _entries(d, c)
+        for k, o in enumerate(kt_offsets(d, c)):
+            if kt_tag(d, o) != 'nodecp':
+                continue
+            n = struct.unpack_from('<I', d, o + 0x14)[0]
+            if n != n0:
+                raise ValueError(f'cpf nodecp has {n} slots for {n0} nodes')
+            tab_at = struct.unpack_from('<I', d, o + 0x20)[0]
+            tab = struct.unpack_from(f'<{n}I', d, o + tab_at)
+            size = struct.unpack_from('<I', d, o + 0x10)[0]
+            used = sorted((t, i) for i, t in enumerate(tab) if t)
+            recs = {i: bytes(d[o + t:o + (used[j + 1][0] if j + 1 < len(used) else size)]) for j, (t, i) in enumerate(used)}
+            n_new = n0 + len(bones)
+            body = bytearray(d[o:o + tab_at]) + bytes(4 * n_new)
+            body = bytearray(_pad16(bytes(body)))
+            offs = [0] * n_new
+            for i in sorted(recs, key=lambda i: tab[i]):
+                offs[i] = len(body)
+                body += _pad16(recs[i])
+            struct.pack_into(f'<{n_new}I', body, tab_at, *offs)
+            struct.pack_into('<II', body, 0x10, len(body), n_new)
+            ents[k] = bytes(body)
+        head = d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]]
+        new['cpf'] = _container(head, ents)
+    # ---- the root: every chunk in its order, the rewritten ones replaced
+    tab = struct.unpack_from('<I', d, 0x20)[0]
+    cnt = struct.unpack_from('<I', d, 0x14)[0]
+    roff = list(struct.unpack_from(f'<{cnt}I', d, tab))
+    first = min(o for o in roff if o)
+    out = bytearray(d[:first])
+    by_off = {v: k for k, v in chunks.items()}
+    order = sorted(o for o in roff if o)
+    where = {}
+    for i, o in enumerate(order):
+        nxt = order[i + 1] if i + 1 < len(order) else len(d)
+        blob = new[by_off[o]] if o in by_off else bytes(d[o:nxt])
+        out += b'\0' * (-len(out) % 16)
+        where[o] = len(out)
+        out += blob
+    out += b'\0' * (-len(out) % 16)
+    struct.pack_into(f'<{cnt}I', out, tab, *[where[o] if o else 0 for o in roff])
+    struct.pack_into('<I', out, 0x10, len(out))
+    fresh = Model(bytes(out), bytes(model.tmcl))
+    model.__dict__.update(fresh.__dict__)
+    return new_ids
+
+
+def bust_rig(model, per_breast=53):
+    """More bones for the breasts: up to per_breast a breast (53: with the game's 18 points, 71), each at the middle of
+    a pair of nearby soft-body points (the shortest pairs among each point's 6 nearest, in the bind pose; none whose
+    middle is within 0.3 of the points' spacing of one already taken), named OPT_bstx_<Left|Right><a>_<b> after its
+    two points' numbers, under the breast's base, with the first point's rotation. A mesh object holds 255 bones at
+    most: the count is what the body's skin (the object with the most vertices on the points) has room for; an object
+    with no room for them all (a swimsuit near the limit) keeps its points only. The game's physics still moves the 18
+    points; the runtime (runtime/hle/body_shape.c) moves the extra bones with physics of their own between them, and
+    lets the arms, the other breast and the stage press each. The vertices: each one's weight on a point is split
+    between that point and the extra bones next to it, by exp(-d^2 / 2 s^2) of their distances (s 0.6 times the
+    points' mean spacing), so with nothing pressing it moves as before. Returns (bones added, vertices changed)."""
+    idx = {n: i for i, n in enumerate(model.node_names)}
+    if any(n.startswith('OPT_bstx_') for n in model.node_names):
+        raise ValueError('already rigged (it has OPT_bstx_ bones)')
+    side_pts, cands = {}, {}
+    for side in ('Left', 'Right'):
+        base = idx.get(f'OPT_Breast_{side}_base')
+        pre = f'OPT_ywrk_{side}'
+        pts = sorted((int(n[len(pre):]), i) for n, i in idx.items() if n.startswith(pre) and n[len(pre):].isdigit())
+        if base is None or len(pts) < 4:
+            continue
+        side_pts[side] = (base, pts)
+        P = {i: model.world[i][12:15] for _, i in pts}
+        edges = set()
+        for _, ia in pts:
+            for _, ib in sorted((math.dist(P[ia], P[ib]), ib) for _, ib in pts if ib != ia)[:6]:
+                edges.add((min(ia, ib), max(ia, ib)))
+        spacing = sum(min(math.dist(P[i], P[j]) for _, j in pts if j != i) for _, i in pts) / len(pts)
+        picked = []
+        for ia, ib in sorted(edges, key=lambda e: math.dist(P[e[0]], P[e[1]])):
+            mid = [(P[ia][k] + P[ib][k]) / 2 for k in range(3)]
+            if all(math.dist(mid, q) > 0.3 * spacing for q in (m for _, _, m in picked)):
+                picked.append((ia, ib, mid))
+        cands[side] = picked
+    if not side_pts:
+        return 0, 0
+    point_nodes = {i for _, pts in side_pts.values() for _, i in pts}
+    users = [o.index for o in model.objects if point_nodes & set(o.palette)]
+
+    def weighted(oi):  # (how many of its vertices are on the points: the skin has the most)
+        return sum(d.vertex_count for d in model.objects[oi].decls)
+    skin = max(users, key=weighted)
+    room = (255 - len(model.objects[skin].palette)) // len(side_pts)
+    cap = max(0, min(per_breast, room))
+    bones, pair_ids, extras_of = [], [], {}
+    num_of = {i: num for _, pts in side_pts.values() for num, i in pts}
+    for side, (base, pts) in side_pts.items():
+        for ia, ib, mid in cands[side][:cap]:
+            w = list(model.world[ia])
+            w[12:15] = mid
+            a, b = sorted((num_of[ia], num_of[ib]))
+            bones.append((f'OPT_bstx_{side}{a:02d}_{b:02d}', base, tuple(w)))
+            pair_ids.append((ia, ib))
+    if not bones:
+        return 0, 0
+    users = [oi for oi in users if len(model.objects[oi].palette) + len(bones) <= 255]
+    n0 = len(model.node_names)
+    pal_add = {oi: list(range(n0, n0 + len(bones))) for oi in users}
+    new_ids = add_bones(model, bones, pal_add)
+    # each point's extra bones (the ones it is an end of) and every bone's bind position
+    names = model.node_names
+    nid = {n: i for i, n in enumerate(names)}
+    for (ia, ib), i in zip(pair_ids, new_ids):
+        for q in (ia, ib):
+            extras_of.setdefault(q, []).append(i)
+    pos = {i: model.world[i][12:15] for i in range(len(names))}
+    spacing = {}
+    for side, (_, pts) in side_pts.items():
+        ds = [min(math.dist(pos[i], pos[j]) for _, j in pts if j != i) for _, i in pts]
+        spacing[side] = sum(ds) / len(ds)
+    sig = {i: 0.6 * spacing[side] for side, (_, pts) in side_pts.items() for _, i in pts}
+    changed = 0
+    for oi in users:
+        obj = model.objects[oi]
+        om, pal = model.obj_matrix(obj), obj.palette
+        slot = {node: k for k, node in enumerate(pal)}
+        for decl in obj.decls:
+            ep = decl.find(U_POS)
+            ej = [decl.find(U_JOINT, k) for k in range(3)]
+            ew = [decl.find(U_WEIGHT, k) for k in range(3)]
+            if not ep or not all(ej) or not all(ew):
+                continue
+            at = model.sec_off[1] + model.vtx['offs'][decl.buffer]
+            buf = model.tmcl
+            for v in range(decl.vertex_count):
+                o = at + v * decl.stride
+                infl = {}
+                for k in range(3):
+                    for j, wt in zip(read_element(buf, o, ej[k]), read_element(buf, o, ew[k])):
+                        if wt > 0 and j < len(pal):
+                            infl[pal[j]] = infl.get(pal[j], 0) + wt
+                if not point_nodes & set(infl):
+                    continue
+                p = xf_point(read_element(buf, o, ep)[:3], om)
+                out = {}
+                for node, wt in infl.items():
+                    if node not in point_nodes or node not in extras_of:
+                        out[node] = out.get(node, 0) + wt
+                        continue
+                    s2 = 2 * sig[node] ** 2
+                    cand = [node] + extras_of[node]
+                    g = [math.exp(-math.dist(p, pos[c]) ** 2 / s2) for c in cand]
+                    tot = sum(g) or 1
+                    for c, gc in zip(cand, g):
+                        out[c] = out.get(c, 0) + wt * gc / tot
+                top = sorted(out.items(), key=lambda x: -x[1])[:12]
+                total = sum(infl.values())
+                ssum = sum(w for _, w in top) or 1
+                top = [(n, w * total / ssum) for n, w in top] + [(None, 0.0)] * (12 - len(top))
+                for k in range(3):
+                    four = top[4 * k:4 * k + 4]
+                    write_element(buf, o, ej[k], [slot[n] if n is not None else 0 for n, _ in four])
+                    write_element(buf, o, ew[k], [w for _, w in four])
+                changed += 1
+    return len(bones), changed
+
+
+def _mat_mul_rows(a, b):
+    """a * b, 4x4, row vectors (16 floats each)."""
+    return tuple(sum(a[r * 4 + k] * b[k * 4 + c] for k in range(4)) for r in range(4) for c in range(4))
+
+
 def chain_swing(model, stiff):
     """Sets a physics chain's per-node values (ACSCLS node records +0x80, +0x84: see move_bones), {node: value}. They fall
     along a chain (Momiji's ponytail: 0.6 at the root, 0.1 at the tip). Found by testing: higher swings more."""

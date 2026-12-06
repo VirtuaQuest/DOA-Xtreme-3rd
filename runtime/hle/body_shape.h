@@ -8,7 +8,7 @@ extern "C" {
 // The settings that are numbers, 1 meaning as she is (body_shape.c BODY_KEYS: their body.ini names and ranges)
 enum {
     BODY_BUST_SIZE, BODY_BUST_JIGGLE, BODY_BUTT_SIZE, BODY_BUTT_JIGGLE, BODY_THIGH_SIZE, BODY_THIGH_JIGGLE,
-    BODY_ARM_SIZE, BODY_CALF_SIZE, BODY_WAIST_SIZE, BODY_BUST_WEIGHT, BODY_BUST_CONTACT, BODY_NVALUES
+    BODY_ARM_SIZE, BODY_CALF_SIZE, BODY_WAIST_SIZE, BODY_BUST_WEIGHT, BODY_BUST_CONTACT, BODY_BUST_FIRMNESS, BODY_BUST_SOFTNESS, BODY_NVALUES
 };
 // The soft-body regions, as a costume's _YWRK.ywrk presets go: breasts, hips (the bottom), thighs
 enum { BODY_REGION_BUST, BODY_REGION_BUTT, BODY_REGION_THIGHS, BODY_NREGIONS };
