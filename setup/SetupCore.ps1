@@ -3,7 +3,8 @@
 # thread. Messages go to $Shared.Queue as "KIND|text"; the window reads them. Key values are never printed or logged.
 
 $script:MsysRoot = 'C:\msys64'   # (the Makefile's instructions and the launcher expect it here)
-$script:GameIdPrefix = '01009cc00c97'
+$script:GameId = '01009cc00c97c000'
+$script:DlcIdPattern = '^01009cc00c97d[0-9a-f]{3}$'
 $script:Packages = @('make', 'mingw-w64-ucrt-x86_64-binutils', 'mingw-w64-ucrt-x86_64-clang', 'mingw-w64-ucrt-x86_64-lld',
     'mingw-w64-ucrt-x86_64-sdl3', 'mingw-w64-ucrt-x86_64-ffmpeg', 'mingw-w64-ucrt-x86_64-shaderc',
     'mingw-w64-ucrt-x86_64-vulkan-headers', 'mingw-w64-ucrt-x86_64-vulkan-loader',
@@ -179,7 +180,7 @@ function Install-Tools {
     Write-Step 'Build tools are ready.'
 }
 
-# What's in the folder, from each file's own headers (names can say anything). Returns base, update, DLC list, problems.
+# One NSP can supply the base, update and many DLC. Classify each listed entry independently.
 function Get-GameFiles([string]$Folder, [string]$KeysFile) {
     if (-not (Test-Path -LiteralPath $KeysFile -PathType Leaf)) { throw "Keys file not found: $KeysFile" }
     if (-not (Select-String -LiteralPath $KeysFile -Pattern '^\s*header_key\s*=' -Quiet)) {
@@ -204,21 +205,29 @@ function Get-GameFiles([string]$Folder, [string]$KeysFile) {
             $result.Unreadable += $f.Name
             continue
         }
-        $text = $lines -join "`n"
-        $m = [regex]::Match($text, '(program|publicdata)\s+id\s+([0-9a-f]{16})')
-        if (-not $m.Success) { $result.Other += $f.Name; continue }
-        $kind, $id = $m.Groups[1].Value, $m.Groups[2].Value
-        if (-not $id.StartsWith($GameIdPrefix)) { $result.Other += $f.Name; continue }
-        if ($kind -eq 'publicdata') {
-            if ($seen.ContainsKey($id)) { $result.Duplicates++ } else { $seen[$id] = 1; $result.Dlc += $f.FullName }
-        } elseif ($text -match 'romfs\(patch\)') {
-            $v = [regex]::Match($f.Name, '\[v(\d+)\]')
-            $version = if ($v.Success) { [int64]$v.Groups[1].Value } else { 0 }
-            if ($null -ne $result.Update) { $result.Duplicates++ }
-            if ($version -gt $result.UpdateVersion) { $result.Update = $f.FullName; $result.UpdateVersion = $version }
-        } else {
-            if ($null -ne $result.Base) { $result.Duplicates++ } else { $result.Base = $f.FullName }
+        $found = $false
+        foreach ($line in $lines) {
+            if ($line -notmatch '\s(program|publicdata)\s+id\s+([0-9a-f]{16})\b') { continue }
+            $kind, $id = $Matches[1], $Matches[2]
+            if ($kind -eq 'publicdata' -and $id -match $DlcIdPattern) {
+                if ($seen.ContainsKey($id)) { $result.Duplicates++ }
+                else {
+                    $seen[$id] = 1
+                    $result.Dlc += [pscustomobject]@{ Path = $f.FullName; Id = $id }
+                }
+            } elseif ($kind -eq 'program' -and $id -eq $GameId) {
+                if ($line -match 'romfs\(patch\)') {
+                    $version = 0
+                    if ($line -match '\bversion (\d+)') { $version = [int64]$Matches[1] }
+                    elseif ($f.Name -match '\[v(\d+)\]') { $version = [int64]$Matches[1] }
+                    if ($result.Update) { $result.Duplicates++ }
+                    if ($version -gt $result.UpdateVersion) { $result.Update = $f.FullName; $result.UpdateVersion = $version }
+                } elseif ($result.Base) { $result.Duplicates++ }
+                else { $result.Base = $f.FullName }
+            } else { continue }
+            $found = $true
         }
+        if (-not $found) { $result.Other += $f.Name }
     }
     [pscustomobject]$result
 }
@@ -237,16 +246,25 @@ function Invoke-Extract($Files, [string]$KeysFile) {
     $stamp = Join-Path $out 'extracted-from.txt'
     if (Test-Path -LiteralPath $stamp) { Remove-Item -LiteralPath $stamp -Force }
     Write-Step 'Extracting the game...'
-    if ($Files.Update) { $list = @($script_, $Files.Update, $KeysFile, $out, '--base', $Files.Base) }
-    else { $list = @($script_, $Files.Base, $KeysFile, $out) }
-    $code = Invoke-Tool $vp (@('-I', '-u') + $list)
-    if ($code -ne 0) { throw "Extracting the game failed (exit code $code). See the log." }
-    $i = 0
-    foreach ($d in $Files.Dlc) {
-        $i++
-        Send-Message 'DETAIL' "DLC $i of $($Files.Dlc.Count)"
-        $code = Invoke-Tool $vp @('-I', '-u', $script_, $d, $KeysFile, $out)
-        if ($code -ne 0) { throw "Extracting $([IO.Path]::GetFileName($d)) failed (exit code $code). See the log." }
+    # Batch IDs by source so a combined NSP is processed once. A separate update can still
+    # use a bundled base, whose DLC must then be read without overwriting the patched game.
+    $program = if ($Files.Update) { $Files.Update } else { $Files.Base }
+    $jobs = [ordered]@{}
+    $jobs[$program] = @($GameId)
+    foreach ($d in $Files.Dlc) { $jobs[$d.Path] += @($d.Id) }
+    $progress = @{ Dlc = 0 }
+    foreach ($path in $jobs.Keys) {
+        $list = @('-I', '-u', $script_, $path, $KeysFile, $out, '--select') + $jobs[$path]
+        if ($path -eq $program -and $program -ne $Files.Base) { $list += @('--base', $Files.Base) }
+        $code = Invoke-Tool $vp $list @{} {
+            param($line)
+            if ($line -match '\spublicdata\s+id\s+') {
+                $progress.Dlc++
+                Send-Message 'DETAIL' "DLC $($progress.Dlc) of $($Files.Dlc.Count)"
+            }
+            Write-Step $line
+        }
+        if ($code -ne 0) { throw "Extracting $([IO.Path]::GetFileName($path)) failed (exit code $code). See the log." }
     }
     if (-not (Test-Path (Join-Path $out 'exefs\main'))) { throw "Extraction finished without the game's program." }
     [IO.File]::WriteAllText($stamp, (Get-FilesStamp $Files))
@@ -325,7 +343,8 @@ function Find-KeysFile([string]$Game, [string]$Given) {
 
 # What a finished extraction was made from (file names and sizes), so building again from the same files can keep it
 function Get-FilesStamp($Files) {
-    $parts = @(@($Files.Base, $Files.Update) + @($Files.Dlc) | Where-Object { $_ } | ForEach-Object {
+    $paths = @($Files.Base, $Files.Update) + @($Files.Dlc | ForEach-Object { $_.Path })
+    $parts = @($paths | Where-Object { $_ } | Sort-Object -Unique | ForEach-Object {
         $f = Get-Item -LiteralPath $_
         "$($f.Name)|$($f.Length)"
     })

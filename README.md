@@ -20,7 +20,7 @@ with sound, the opening movie, optional 60 and 120 fps modes, a selectable 3D re
 - **A Windows PC:** Windows 10 or 11, 64-bit; a 64-bit CPU from 2008 or newer (SSE4.2; with AVX2, Intel 4th
   generation / AMD Ryzen or newer, it runs about 10% faster: the game is built for the CPU of the PC it's set up on);
   a GPU with Vulkan drivers; about 20 GB of free disk space; an internet connection for the one-time tool download.
-- **Your game, as `.nsp` files dumped from your own console:**
+- **Your game, dumped from your own console as one combined `.nsp` or separate `.nsp` files:**
   - **Base game:** required. Alone, it's the *Basic Free Edition*, as on the console.
   - **The 1.0.6 update:** optional, recommended.
   - **DLC you own:** optional. It unlocks characters, swimsuits and the casino membership.
@@ -31,9 +31,9 @@ getting game files any other way.
 
 ## Install with RecompLauncher
 
-[RecompLauncher](https://recomplauncher.com) can install and update this project for you. Its setup screen asks for two
-things: your game (the folder with its `.nsp` files: base game, and the update and DLC if you have them; or the base
-game's `.nsp`, with the others beside it), and your console's `prod.keys`. Pick `prod.keys`, not `title.keys`. Then it
+[RecompLauncher](https://recomplauncher.com) can install and update this project for you. Its setup screen asks for
+your game and your console's `prod.keys`. Choose the combined `.nsp` if the base game, update and DLC are together,
+or choose the folder for separate files. Pick `prod.keys`, not `title.keys`. Then it
 builds the game for you without the setup window, the same way `Setup.bat` does. The first time, it installs the build tools (MSYS2 and Python 3.12, Windows may ask for permission).
 It takes about an hour and about 20 GB. Then Play starts the game, and the window mode, window size, 3D resolution,
 frame rate (30 by default; 60 and 120 experimental), anti-aliasing, texture filtering, upscaler, FPS counter, controls and background
@@ -46,15 +46,15 @@ game again, in the setup window, without extracting your files again.
    - On GitHub: **Code > Download ZIP**, then right-click the ZIP and pick *Extract All*.
    - Or with Git: `git clone https://github.com/VirtuaQuest/DOA-Xtreme-3rd.git`
    - Put it in a short path without unusual characters, for example `C:\Games\DOAX3Recomp`. Avoid OneDrive folders.
-2. **Put your game files together.** Copy your `.nsp` files into one folder (subfolders are fine), and keep your
-   `prod.keys` anywhere you like.
+2. **Locate your game files.** A combined `.nsp` can stay where it is. For separate files, put them in one folder
+   (subfolders are fine). Keep your `prod.keys` anywhere you like.
 3. **Run `Setup.bat`.** Double-click it. If Windows SmartScreen warns you, pick *More info > Run anyway*: it only
    opens `setup\Setup.ps1`, which you can read first. A window opens with three steps:
    1. **Build tools:** press *Install build tools* if it asks. This installs the free MSYS2 (compilers and libraries,
       into `C:\msys64`) and Python 3.12 through `winget`, a few GB in all. Windows may ask for permission. Keep MSYS2
       installed afterwards: the game uses its libraries.
-   2. **Your game:** choose the folder with your `.nsp` files and your `prod.keys`. Setup reads each file's own
-      headers, so names don't matter, and shows what it found: base game, update, DLC, duplicates.
+   2. **Your game:** choose *NSP file* for a single package or *Folder* for multiple files, then select `prod.keys`.
+      Setup lists the base game, update and DLC it found and skips duplicate entries.
    3. **Build:** press *Build the game*. It extracts your game files into `extracted/`, recompiles the game's code into
       `generated/`, and compiles the program into `build/`. Allow about an hour (54 minutes on a 10-core PC with all DLC).
       It runs in the background, and *Show details* shows what it's doing.

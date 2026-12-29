@@ -2,7 +2,7 @@
 # -Game, -Keys: fill the boxes in. -AutoStart: press Build once they're checked. -Snapshot <png>: run off screen, save a
 # picture of the window when idle, exit (0: ready or built, 1: an error). The last two are for testing.
 # -KeepExtracted: tick "Keep the game files already extracted". -CloseWhenDone: close after a build, exit 0 if it was built.
-# -Prepare: no window. Installs the tools if needed, builds the game from -Game (a folder, or the base game's .nsp) and
+# -Prepare: no window. Installs the tools if needed, builds the game from -Game (a folder or .nsp) and
 # -Keys (default: prod.keys in that folder, then ~/.switch), printing "progress <0..1> <text>" lines; exit 0 when built.
 # For RecompLauncher, through DOAX3Launcher.exe --prepare. An error is one line on stderr.
 param([string]$Game = '', [string]$Keys = '', [switch]$AutoStart, [string]$Snapshot = '', [switch]$KeepExtracted,
@@ -42,22 +42,25 @@ if ($Prepare) {
         }
     }
     try {
-        if (-not $Game) { throw 'No game folder was given (-Game).' }
+        if (-not $Game) { throw 'No game file or folder was given (-Game).' }
         if (-not (Test-Path -LiteralPath $Game)) { throw "The game files aren't there any more: $Game" }
-        # (the base game's .nsp picked: the update and DLC beside it count too)
-        if (Test-Path -LiteralPath $Game -PathType Leaf) { $Game = Split-Path -Parent $Game }
         Say 0 'Checking the build tools'
         if (-not (Get-ToolStatus).Ready) { Install-Tools }
         $keysFile = Find-KeysFile $Game $Keys
         Say 0.10 'Reading your game files'
         $files = Get-GameFiles $Game $keysFile
+        # A combined NSP is self-contained. Keep the launcher's sibling search for a standalone base.
+        if ($files.Base -and -not $files.Update -and -not $files.Dlc -and (Test-Path -LiteralPath $Game -PathType Leaf)) {
+            $Game = Split-Path -Parent $files.Base
+            $files = Get-GameFiles $Game $keysFile
+        }
         if (-not $files.Base) {
             $bad = @($files.Unreadable).Count
             if ($bad -gt 0 -and $null -eq $files.Update -and @($files.Dlc).Count -eq 0) {
                 throw "None of the $bad .nsp files could be read with that prod.keys. The keys may be older than your game files (dump them again from your Switch), or from another console."
             }
             if ($bad -gt 0) { throw "The base game's .nsp couldn't be found: $bad of the files couldn't be read with that prod.keys, and it may be one of them. The keys may be older than the game files." }
-            throw "The base game's .nsp isn't in that folder (title ID 01009CC00C97C000). It's needed, with the update and DLC if you have them."
+            throw "The selected file or folder doesn't contain the base game (title ID 01009CC00C97C000)."
         }
         # (RecompLauncher sets up again after each update: the same files are not extracted again)
         $keep = Test-ExtractedFrom $files
@@ -75,7 +78,7 @@ if ($Prepare) {
 
 $window = [Windows.Markup.XamlReader]::Parse((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Setup.xaml') -Raw))
 $ui = @{}
-foreach ($n in 'Logo', 'InstallButton', 'ToolsText', 'GameBox', 'GameBrowse', 'KeysBox', 'KeysBrowse', 'GameText', 'BuildButton',
+foreach ($n in 'Logo', 'InstallButton', 'ToolsText', 'GameBox', 'GameBrowse', 'NspBrowse', 'KeysBox', 'KeysBrowse', 'GameText', 'BuildButton',
     'CancelButton', 'BuildHint', 'KeepBox', 'StageExtract', 'StageRecompile', 'StageCompile', 'Progress', 'BuildText', 'LogToggle',
     'LogBox', 'PlayButton', 'FolderButton') { $ui[$n] = $window.FindName($n) }
 
@@ -125,6 +128,7 @@ function Update-Buttons {
     $ui.BuildButton.IsEnabled = (-not $state.Busy) -and ($ready -or ($state.Tools -and $haveExtracted -and $ui.KeepBox.IsChecked))
     $ui.InstallButton.IsEnabled = -not $state.Busy
     $ui.GameBrowse.IsEnabled = -not $state.Busy
+    $ui.NspBrowse.IsEnabled = -not $state.Busy
     $ui.KeysBrowse.IsEnabled = -not $state.Busy
     $ui.KeepBox.Visibility = if ($haveExtracted) { 'Visible' } else { 'Collapsed' }
     $ui.CancelButton.Visibility = if ($state.Busy -and $state.Action -eq 'build') { 'Visible' } else { 'Collapsed' }
@@ -167,7 +171,7 @@ function Start-ToolCheck {
 function Start-Scan {
     $g, $k = $ui.GameBox.Text.Trim('" '), $ui.KeysBox.Text.Trim('" ')
     if ($state.Busy -or -not $state.Tools -or -not $g -or -not $k) { return }
-    if (-not (Test-Path -LiteralPath $g)) { Show-GameError "That game folder doesn't exist."; return }
+    if (-not (Test-Path -LiteralPath $g)) { Show-GameError "That game file or folder doesn't exist."; return }
     if ($state.ScanKey -eq "$g|$k") { return }
     $state.ScanKey = "$g|$k"
     $state.Files = $null
@@ -192,7 +196,7 @@ function Show-Files($f) {
     if ($f.Base) {
         Set-Colour $ui.GameText '#34D399'
         $text = "Found: " + ($bits -join ', ') + '.'
-        if ($f.Duplicates) { $text += " $($f.Duplicates) duplicate file(s) will be skipped." }
+        if ($f.Duplicates) { $text += " $($f.Duplicates) duplicate entries will be skipped." }
         if (@($f.Other).Count) { $text += " $(@($f.Other).Count) file(s) belong to something else." }
         if (@($f.Unreadable).Count) { $text += " $(@($f.Unreadable).Count) file(s) couldn't be read (see the details below)." }
         $ui.GameText.Text = $text
@@ -201,7 +205,7 @@ function Show-Files($f) {
     } elseif (@($f.Unreadable).Count) {
         Show-GameError "None of those files could be read. Your keys may be older than the game files: see the details below."
     } else {
-        Show-GameError "That folder doesn't have this game in it."
+        Show-GameError "That file or folder doesn't contain this game."
     }
     Save-Paths
 }
@@ -327,10 +331,16 @@ $ui.InstallButton.Add_Click({
         $ui.ToolsText.Text = 'Installing. This can take a while...'
         Start-Work 'install' 'Install-Tools; "ok"'
     })
+$ui.NspBrowse.Add_Click({
+        $d = New-Object Microsoft.Win32.OpenFileDialog
+        $d.Title = 'Choose a single NSP with the base game and any included update or DLC'
+        $d.Filter = 'Nintendo Switch package (*.nsp)|*.nsp'
+        if ($d.ShowDialog($window)) { $ui.GameBox.Text = $d.FileName; Find-Keys; Start-Scan }
+    })
 $ui.GameBrowse.Add_Click({
         $d = New-Object Windows.Forms.FolderBrowserDialog
         $d.Description = "Choose the folder with your game's .nsp files"
-        if ($ui.GameBox.Text -and (Test-Path -LiteralPath $ui.GameBox.Text)) { $d.SelectedPath = $ui.GameBox.Text }
+        if ($ui.GameBox.Text -and (Test-Path -LiteralPath $ui.GameBox.Text -PathType Container)) { $d.SelectedPath = $ui.GameBox.Text }
         if ($d.ShowDialog() -eq 'OK') { $ui.GameBox.Text = $d.SelectedPath; Find-Keys; Start-Scan }
     })
 $ui.KeysBrowse.Add_Click({
@@ -367,7 +377,9 @@ $window.Add_Closing({
 function Find-Keys {
     if ($ui.KeysBox.Text) { return }
     $places = @()
-    if ($ui.GameBox.Text) { $places += (Join-Path $ui.GameBox.Text 'prod.keys') }
+    $folder = $ui.GameBox.Text
+    if ($folder -and (Test-Path -LiteralPath $folder -PathType Leaf)) { $folder = Split-Path -Parent $folder }
+    if ($folder) { $places += (Join-Path $folder 'prod.keys') }
     $places += (Join-Path $env:USERPROFILE '.switch\prod.keys')
     foreach ($p in $places) { if (Test-Path -LiteralPath $p) { $ui.KeysBox.Text = $p; return } }
 }

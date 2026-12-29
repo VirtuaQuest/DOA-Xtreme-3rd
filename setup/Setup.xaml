@@ -113,14 +113,17 @@
                 <RowDefinition Height="8"/>
                 <RowDefinition Height="Auto"/>
               </Grid.RowDefinitions>
-              <TextBlock Text="Game folder" VerticalAlignment="Center"/>
+              <TextBlock Text="Game files" VerticalAlignment="Center"/>
               <TextBox x:Name="GameBox" Grid.Column="1" Style="{StaticResource Field}"/>
-              <Button x:Name="GameBrowse" Grid.Column="2" Style="{StaticResource Btn}" Content="Browse" Margin="8,0,0,0"/>
+              <StackPanel Grid.Column="2" Orientation="Horizontal">
+                <Button x:Name="NspBrowse" Style="{StaticResource Btn}" Content="NSP file" Margin="8,0,0,0"/>
+                <Button x:Name="GameBrowse" Style="{StaticResource Btn}" Content="Folder" Margin="8,0,0,0"/>
+              </StackPanel>
               <TextBlock Grid.Row="2" Text="Keys file" VerticalAlignment="Center"/>
               <TextBox x:Name="KeysBox" Grid.Row="2" Grid.Column="1" Style="{StaticResource Field}"/>
               <Button x:Name="KeysBrowse" Grid.Row="2" Grid.Column="2" Style="{StaticResource Btn}" Content="Browse" Margin="8,0,0,0"/>
             </Grid>
-            <TextBlock x:Name="GameText" Style="{StaticResource Hint}" Margin="34,10,0,0" Text="Choose the folder with your game's .nsp files (the base game, plus its update and DLC if you have them) and the prod.keys dumped from your own console."/>
+            <TextBlock x:Name="GameText" Style="{StaticResource Hint}" Margin="34,10,0,0" Text="Choose one .nsp or a folder of .nsp files and your console's prod.keys. The base game, update and DLC can share one file."/>
           </StackPanel>
         </Border>
 
