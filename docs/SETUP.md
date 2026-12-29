@@ -14,8 +14,8 @@ You need files dumped from **your own** Switch and your own copy of the game:
 | DLC `.nsp` files | no | add-on content (title IDs `01009CC00C97Dxxx`) |
 | `prod.keys` | yes | your console's keys, dumped from the same console |
 
-Put the `.nsp` files in one folder; subfolders are fine. Setup tells them apart by their contents, not their names,
-and skips duplicates and files from other games.
+Use *NSP file* for a single package. It can include the base game, update and DLC in any order. Use *Folder* to
+combine content from several packages, including subfolders. Setup skips duplicate DLC IDs and files from other games.
 
 Keep the keys **at least as new as your game files**. A key file dumped before an update came out can't decrypt
 that update. Setup then reports those files as unreadable, and the details mention a missing `titlekek_..` or
@@ -55,7 +55,10 @@ From the project folder, in Git Bash or an MSYS2 UCRT64 shell. In Git Bash, firs
 is a Windows program.
 
 ```sh
-# the game: with the update, extract the update and give the base game with --base (it writes the patched game)
+# For a combined NSP, run just this extraction command, then skip to make gen.
+.venv/Scripts/python -I tools/nsp_extract.py "C:/path/combined.nsp" "C:/path/prod.keys" extracted
+
+# For separate files, extract the update and give the base game with --base (it writes the patched game)
 .venv/Scripts/python -I tools/nsp_extract.py "C:/path/update.nsp" "C:/path/prod.keys" extracted --base "C:/path/base.nsp"
 #   (without the update: .venv/Scripts/python -I tools/nsp_extract.py "C:/path/base.nsp" "C:/path/prod.keys" extracted)
 # each DLC, into the same folder (they go to extracted/aoc/<id>/)
@@ -69,18 +72,19 @@ make -j16       # compile build/doax3recomp.exe, build/doaxgame.dll and build/DO
 
 ## Without a window (RecompLauncher, scripts)
 
-- `DOAX3Launcher.exe --prepare --game <folder or base .nsp> [--keys <prod.keys>]` installs the tools if they're missing,
+- `DOAX3Launcher.exe --prepare --game <folder or .nsp> [--keys <prod.keys>]` installs the tools if they're missing,
   then reads, extracts and builds, printing lines like `progress 0.450 Recompiling the game's code`. It exits with 0
-  when the game is built; an error is one line on stderr, and the whole story is in `setup.log`. Given a `.nsp`, it
-  reads the whole folder it's in. RecompLauncher passes the `prod.keys` the player picked with `--keys`; a keys file
-  without a `header_key` (a `title.keys` picked by mistake) is swapped for the `prod.keys` beside it. Without `--keys`,
+  when the game is built. Errors go to stderr and `setup.log`. A combined `.nsp` is read on its own. A standalone base
+  still triggers a search for separate updates and DLC in its folder. RecompLauncher passes the selected `prod.keys`
+  with `--keys`. A keys file without a `header_key` (a `title.keys` picked by mistake) is swapped for the `prod.keys`
+  beside it. Without `--keys`,
   it uses the first `prod.keys` it finds in the game folder (or a folder in it, two deep), the folder above it,
   `%USERPROFILE%\.switch`, or the Ryujinx, yuzu, suyu, sudachi, citron and eden key folders in `%APPDATA%`. When the game files are the same as last time (names and sizes), the files
   already extracted are kept, so setting up again after an update only builds.
 - `DOAX3Launcher.exe --play` starts the game straight away and returns its exit code. In a release folder, when
   `release.txt` names a newer version than the last build (`build\built-from.txt`), it builds again first, in the setup
   window, keeping the extracted game files. Exit code 20: not set up yet; 21: that build didn't finish.
-- The same in PowerShell: `setup\Setup.ps1 -Prepare -Game <folder> [-Keys <file>]`.
+- The same in PowerShell: `setup\Setup.ps1 -Prepare -Game <folder or .nsp> [-Keys <file>]`.
 
 ## Troubleshooting
 

@@ -6,7 +6,7 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your DEAD OR ALIVE Xtreme 3 Scarlet files from your Switch: the folder with the .nsp files (base game, and the 1.0.6 update and DLC if you have them), or the base game's .nsp",
+      "label": "Your DEAD OR ALIVE Xtreme 3 Scarlet dump from your Switch. Choose one .nsp with the base game and any included update and DLC, or the folder containing your .nsp files.",
       "role": "game",
       "formats": [{ "type": "folder" }, { "type": "file", "extensions": ["nsp"] }]
     },

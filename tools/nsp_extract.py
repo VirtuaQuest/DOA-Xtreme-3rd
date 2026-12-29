@@ -1,10 +1,10 @@
 """Extract exefs/romfs from an NSP with the user's own keys (PFS0 > NCA3 > PFS0/RomFS).
 
-Usage: nsp_extract.py <game.nsp> <prod.keys> <outdir> [--base <base game.nsp>] [--no-romfs] [--list]
+Usage: nsp_extract.py <game.nsp> <prod.keys> <outdir> [--base <base game.nsp>] [--no-romfs] [--list] [--select ID ...]
 
 Writes <outdir>/exefs/* and <outdir>/romfs/** from the program NCA, and <outdir>/control/** from the control NCA.
 An update NSP's RomFS is a BKTR patch of the base game's: pass the base game NSP with --base. A DLC NSP's RomFS goes
-to <outdir>/aoc/<its data id>/**.
+to <outdir>/aoc/<its data id>/**. A combined NSP can supply all three in one pass.
 """
 import argparse
 import bisect
@@ -65,6 +65,8 @@ class Nca:
         assert hdr[0x200:0x204] == b'NCA3', hdr[0x200:0x204]
         self.hdr = hdr
         self.content_type = hdr[0x205]
+        self.version = -1
+        self.control = None
         self.program_id = struct.unpack_from('<Q', hdr, 0x210)[0]
         rev = max(hdr[0x206], hdr[0x220])
         rev = rev - 1 if rev else 0
@@ -224,6 +226,30 @@ def extract_romfs(sec, outdir, verbose=False):
     print(f'  romfs: {count} files, {total:,} bytes')
 
 
+def link_programs(ncas, metadata):
+    """Match programs to their controls by content ID, independent of file order in a combined NSP."""
+    by_id = {name.split('.')[0].lower(): nca for name, nca in ncas}
+    for meta in metadata:
+        sec = meta.sections[0]
+        for name, off, size in pfs0_entries(sec.read, sec.data_off):
+            if not name.endswith('.cnmt'):
+                continue
+            version, kind, extra, count = struct.unpack('<IBxHH', sec.read(off + 8, 10))
+            if kind not in (0x80, 0x81):  # Application, Patch
+                continue
+            # PackagedContentInfo records follow the fixed and extended CNMT headers.
+            start = 0x20 + extra
+            if start + count * 0x38 > size:
+                raise ValueError('truncated content metadata')
+            records = sec.read(off + start, count * 0x38)
+            members = [by_id.get(records[i + 0x20:i + 0x30].hex()) for i in range(0, len(records), 0x38)]
+            for program in members:
+                if program and program.content_type == 0:
+                    program.version = version
+                    program.control = next((c for c in members if c and c.content_type == 2
+                                            and c.program_id == program.program_id), None)
+
+
 def open_nsp(path, keys):
     """[(name, Nca)] of an NSP's content NCAs (the meta NCA left out)."""
     f = open(path, 'rb')
@@ -236,8 +262,52 @@ def open_nsp(path, keys):
             assert struct.unpack_from('<I', t, 0)[0] == 0x10004, 'expected RSA-2048 ticket'
             assert t[0x281] == 0, f'{name}: a personalized ticket (its title key is encrypted for one console)'
             tickets[t[0x2A0:0x2B0]] = t[0x180:0x190]
-    return [(name, Nca(f, off, size, keys, tickets)) for name, off, size in ents
+    ncas = [(name, Nca(f, off, size, keys, tickets)) for name, off, size in ents
             if name.endswith('.nca') and not name.endswith('.cnmt.nca')]
+    if any(n.content_type == 0 and is_update(n) for _, n in ncas):
+        link_programs(ncas, (Nca(f, off, size, keys, tickets) for name, off, size in ents
+                             if name.endswith('.cnmt.nca')))
+    return ncas
+
+
+def is_update(nca):
+    return any(s.patch for s in nca.sections)
+
+
+def base_romfs(ncas, program, idx):
+    for _, nca in ncas:
+        if nca.content_type == 0 and nca.program_id == program.program_id and not is_update(nca):
+            return next(s for s in nca.sections if s.idx == idx)
+    sys.exit('this update needs its matching base game in the same NSP or via --base')
+
+
+def select_content(ncas, ids):
+    """Choose one program per game (prefer the latest patch), its control, and each requested DLC once."""
+    programs, dlc = {}, {}
+    for _, nca in ncas:
+        pid = nca.program_id
+        if ids and pid not in ids:
+            continue
+        if nca.content_type == 0:
+            prev = programs.get(pid)
+            if prev is None or (is_update(nca), nca.version) > (is_update(prev), prev.version):
+                programs[pid] = nca
+        elif nca.content_type == 5:
+            dlc.setdefault(pid, nca)
+    if ids and set(ids) - programs.keys() - dlc.keys():
+        sys.exit('the selected content is missing from this NSP')
+    selected = set(dlc.values())
+    for pid, program in programs.items():
+        selected.add(program)
+        control = program.control
+        if control is None:
+            controls = [n for _, n in ncas if n.content_type == 2 and n.program_id == pid]
+            if len(controls) > 1:
+                sys.exit('multiple control files without matching content metadata')
+            control = next(iter(controls), None)
+        if control:
+            selected.add(control)
+    return selected
 
 
 def main():
@@ -248,13 +318,18 @@ def main():
     ap.add_argument('--base', help="an update's base game NSP (its RomFS is patched by the update's)")
     ap.add_argument('--no-romfs', action='store_true', help='leave the RomFS out (exefs and control only)')
     ap.add_argument('--list', action='store_true', help='describe the NCAs only')
+    ap.add_argument('--select', nargs='+', type=lambda s: int(s, 16), help='only these game or DLC IDs (hex)')
     a = ap.parse_args()
     keys = load_keys(a.keys)
     ncas = open_nsp(a.nsp, keys)
+    selected = None if a.list else select_content(ncas, a.select)
     base = None
     for name, nca in ncas:
+        if selected is not None and nca not in selected:
+            continue
         kind = CONTENT_TYPES.get(nca.content_type, '?')
-        print(f'{name}  {kind:10} id {nca.program_id:016x}  keygen {nca.keygen}  '
+        version = f'version {nca.version}  ' if nca.version >= 0 else ''
+        print(f'{name}  {kind:10} id {nca.program_id:016x}  keygen {nca.keygen}  {version}'
               + '  '.join(f's{s.idx}:{"pfs0" if s.fs_type == 1 else "romfs"}{"(patch)" if s.patch else ""} '
                           f'{s.size:,}' for s in nca.sections))
         if a.list:
@@ -266,11 +341,9 @@ def main():
                     extract_pfs0(s, os.path.join(a.outdir, 'exefs'))
                 elif s.idx == 1 and not a.no_romfs:
                     if s.patch:
-                        if not a.base:
-                            sys.exit('this is an update: pass the base game NSP with --base')
-                        base = base or next(n for _, n in open_nsp(a.base, keys) if n.content_type == 0)
-                        assert base.program_id == nca.program_id, 'the base NSP is another game'
-                        s.attach_base(next(b for b in base.sections if b.idx == s.idx))
+                        if base is None:
+                            base = open_nsp(a.base, keys) if a.base else ncas
+                        s.attach_base(base_romfs(base, nca, s.idx))
                     print(' romfs:')
                     extract_romfs(s, os.path.join(a.outdir, 'romfs'))
         elif kind == 'control':
